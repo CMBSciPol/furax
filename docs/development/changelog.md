@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `window_valid_fraction`: the share of the white noise left in a periodogram estimate, assuming gaps were filled without noise (#533)
 - `bin_periodogram` averages a periodogram in bins one frequency resolution wide, then 1% wide (#533)
 - `NoiseFitConfig.fill` (`'linear'` or `'pca'`) selects how the mapmaker fills the flagged samples before PSD estimation (#533)
+- `DeferredOperator(build, *members)`, the operator `build(*members)` built when applied: lifted over a `StackedEnsemble`, it keeps the ensemble's arrays at their strides (#499)
 
 ### Changed
 

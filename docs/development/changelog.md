@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AssemblyOperator` assembles the members of an ensemble, each acting on its own parts of the vectors, set per leaf by `in_strides` and `out_strides`; `RaggedAssemblyOperator` assembles a list of operators of different shapes (#525)
 - `DeferredOperator(build, *members)`, the operator `build(*members)` built when applied: lifted over a `StackedEnsemble`, it keeps the ensemble's arrays at their strides (#499)
 - `reduce` fuses `AssemblyOperator`s over the same ensemble into one sweep over the members: composed through vectors of one entry per member, or summed while reading the same input or writing the same output (#529)
+- `PointingOperator.with_landscape` reads the same samples from the map of another landscape, through `AbstractSampler.with_landscape` (#505)
 
 ### Changed
 
@@ -84,7 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `furax-so-map` logs the excluded observations as a warning with their reasons, and adds one line per observation read, the start of each solve and a progress line every 10 CG steps (#432)
 - `furax-so-map` shows the messages below WARNING of process 0 only on the console, and its log files also hold the messages logged before they were created (#432)
 - The multi-observation mapmaker's pass over the data runs on the ensemble engine: a `HostEnsemble` of each bucket's slots replaces the hand-rolled accumulation loop (#401)
-- The multi-observation mapmaker's left-hand side (`BucketNormalOperator`, `MemberOperator`) runs on the ensemble engine (#414)
+- The multi-observation mapmaker's left-hand side runs on the ensemble engine (#414)
 - `LazyPreprocSOTODLibObservation` now caches each preprocessing group in a file of its own, shared by runs that select or join the wafers differently (#450)
 - `furax-so-map` and `furax-so-cache` select every wafer by default, instead of `ws0`; `--wafer` selects a subset, and the value `all` is removed (#449)
 - Documentation: the navigation is pinned in the left sidebar, and the user-guide URLs use dashes, e.g. `user-guide/getting-started/` (#460)
@@ -130,6 +131,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `OneOverFNoiseModel` takes a positive `alpha` and its PSD model is changed to $\sigma^2 (f^\alpha + f_k^\alpha) / (f^\alpha + f_0^\alpha)$; it also fits `f0`, `alpha` below 6, and `fk` below the Nyquist frequency (#533)
 - **Breaking:** the noise fit estimates the PSD with `periodogram` instead of Welch segments: `padding_aware_welch` and `NoiseFitConfig.nperseg` are removed, and `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit` take the frequencies, PSD and mask of `periodogram` and the `valid_fraction` of its gaps filled without noise (#533)
 - `NoiseFitConfig.max_iter` defaults to 1000 instead of 100 (#533)
+- `WeightOperator.weight` is renamed `ninv`, as in `NestedWeightOperator` (#505)
 
 ### Removed
 

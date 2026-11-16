@@ -15,7 +15,7 @@ from jaxtyping import Array, PyTree
 
 from furax.core import StackedEnsemble, lift
 
-from ._model import DROP_REASONS, SHARED_TEMPLATES, TEMPLATES
+from ._tile import DROP_REASONS, SHARED_TEMPLATES, TEMPLATES
 from .layout import TilePlacement
 
 
@@ -29,9 +29,7 @@ def template_amplitudes(
     """
     amplitudes = {}
     if (per_detector := x.get(TEMPLATES)) is not None:
-        bundle = buckets[0].template.explicit[TEMPLATES]
-        assert bundle is not None
-        operator = bundle.operator
+        operator = buckets[0].template.explicit[TEMPLATES].operator
         per_bucket = [placement.gather(a) for a in per_detector]
         for name in per_bucket[0]:
             # the detector axis follows the stream axis, if any (see `Template`), after the
@@ -58,7 +56,7 @@ def detector_drops(
     """
     per_bucket = []
     for tiles in buckets:
-        flags = lift(lambda tile: {r: getattr(tile.model, r) for r in DROP_REASONS}, tiles)
+        flags = lift(lambda tile: {r: getattr(tile, r) for r in DROP_REASONS}, tiles)
         leaves, treedef = jax.tree.flatten(placement.gather(flags.stacked))
         # a flag the same in every tile, as when none is dropped, is held once
         leaves = [
@@ -84,7 +82,7 @@ def noise_parameters(
     per_bucket = []
     for tiles in buckets:
         # the parameters of the detectors are held per tile: `(tile, ..., detector)`
-        noise = lift(lambda tile: tile.model.noise_model, tiles)
+        noise = lift(lambda tile: tile.noise_model, tiles)
         leaves, _ = jax.tree_util.tree_flatten_with_path(placement.gather(noise.stacked))
         per_bucket.append(
             {

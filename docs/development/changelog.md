@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `window_valid_fraction`: the share of the white noise left in a periodogram estimate, assuming gaps were filled without noise (#533)
 - `bin_periodogram` averages a periodogram in bins one frequency resolution wide, then 1% wide (#533)
 - `NoiseFitConfig.fill` (`'linear'` or `'pca'`) selects how the mapmaker fills the flagged samples before PSD estimation (#533)
+- `Ensemble.zip` takes `strides`, to hand a leaf whole to every member, one entry per s members, or one per segment (#524)
+- `HostEnsemble.zip` pairs the members read from the host with arrays the devices hold (#524)
+- The strides and member axes of an ensemble may be given as a prefix of the pytree they describe, one value for a whole subtree (#524)
 
 ### Changed
 

@@ -42,6 +42,8 @@ from jax.sharding import PartitionSpec as P
 from jax.tree_util import GetAttrKey, PyTreeDef, register_pytree_with_keys
 from jaxtyping import Array, Bool, Int, PyTree
 
+from furax.tree import is_array as _is_array
+
 __all__ = [
     'Ensemble',
     'HostEnsemble',
@@ -1743,10 +1745,6 @@ def _per_leaf(treedef: PyTreeDef, values: PyTree[Any], name: str) -> list[Any]:
 def _is_single_value(value: Any) -> bool:
     """Whether `value` is one stride or one member axis: an integer, a string or None."""
     return value is None or isinstance(value, int | str)
-
-
-def _is_array(leaf: Any) -> bool:
-    return isinstance(leaf, jax.Array | np.ndarray)
 
 
 def _is_abstract(leaf: Any) -> bool:

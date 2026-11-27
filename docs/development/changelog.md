@@ -62,6 +62,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `DeferredOperator(build, *members)`, the operator `build(*members)` built when applied: lifted over a `StackedEnsemble`, it keeps the ensemble's arrays at their strides (#499)
 - `reduce` fuses `AssemblyOperator`s over the same ensemble into one sweep over the members: composed through vectors of one entry per member, or summed while reading the same input or writing the same output (#529)
 - `PointingOperator.with_landscape` reads the same samples from the map of another landscape, through `AbstractSampler.with_landscape` (#505)
+- `LowRankNoiseModel`, the noise covariance $D_b + V G_b V^\dagger$ in frequency bins across the detectors of an observation, and `WeightingMode.LOW_RANK`, which weights the mapmaker with it, its modes marginalized over each observation (#TBD)
+- `BinnedNoiseModel`, the decoupled term of a `LowRankNoiseModel`; their exact operators `fourier_covariance` and `fourier_inverse_covariance`, and `low_rank_modes` and `modes_core` (#TBD)
+- `MapMakingConfig.diagnostics` reports the residual χ² of each detector and observation, per frequency band, and the residual map (#TBD)
 
 ### Changed
 

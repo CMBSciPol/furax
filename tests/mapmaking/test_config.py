@@ -10,6 +10,7 @@ from furax.mapmaking.config import (
     AzimuthSynchronousConfig,
     BinsConfig,
     CommonModeConfig,
+    DiagnosticsConfig,
     ExplicitGapsConfig,
     GapsConfig,
     GapTreatment,
@@ -253,11 +254,40 @@ def test_noise_fit_fill_from_yaml(section, expected, tmp_path):
     assert MapMakingConfig.load_yaml(path) == config
 
 
-def test_correlated_weight_rejects_implicit_templates():
-    options = {
-        'weighting': WeightingConfig(mode=WeightingMode.TOEPLITZ),
+@pytest.mark.parametrize(
+    ('options', 'match'),
+    [
+        (
+            {
+                'weighting': WeightingConfig(
+                    mode=WeightingMode.LOW_RANK, source=NoiseSource.PRECOMPUTED
+                )
+            },
+            'source=fit',
+        ),
+        ({'gaps': GapsConfig(treatment=GapTreatment.NESTED)}, 'mask or explicit'),
+        ({'fft_friendly_sample_count': False}, 'fft_friendly_sample_count=true'),
+    ],
+    ids=['precomputed', 'nested-gaps', 'unpadded'],
+)
+def test_low_rank_weighting_rejects(options, match):
+    base = {
+        'weighting': WeightingConfig(mode=WeightingMode.LOW_RANK),
         'detector_tile_size': 0,
         'gaps': GapsConfig(treatment=GapTreatment.MASK),
+        'fft_friendly_sample_count': True,
+    }
+    with pytest.raises(ValueError, match=match):
+        MapMakingConfig(**(base | options))
+
+
+@pytest.mark.parametrize('mode', [WeightingMode.TOEPLITZ, WeightingMode.LOW_RANK])
+def test_correlated_weight_rejects_implicit_templates(mode: WeightingMode):
+    options = {
+        'weighting': WeightingConfig(mode=mode),
+        'detector_tile_size': 0,
+        'gaps': GapsConfig(treatment=GapTreatment.MASK),
+        'fft_friendly_sample_count': True,
     }
     with pytest.raises(ValueError, match='explicit=true for spline_drift'):
         MapMakingConfig(
@@ -410,3 +440,17 @@ class TestSplineDrift:
         templates = TemplatesConfig(spline_drift=SplineDriftConfig(samples_per_knot={'qu': 500}))
         with pytest.raises(ValueError, match='per stream requires demodulated=True'):
             MapMakingConfig(templates=templates)
+
+
+@pytest.mark.parametrize(
+    ('value', 'expected'),
+    [
+        (True, DiagnosticsConfig()),
+        (False, None),
+        ({'residual_map': False}, DiagnosticsConfig(residual_map=False)),
+        ({'chi2': False, 'bands': [], 'residual_map': False}, None),
+    ],
+)
+def test_diagnostics_load_from_a_bool_or_options(value, expected):
+    config = MapMakingConfig.load_dict({'diagnostics': value})
+    assert config.diagnostics_config == expected

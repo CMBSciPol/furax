@@ -10,12 +10,14 @@ from furax.mapmaking._tile import (
     _fit_frequencies,
     _noise_model,
     _sample_mask,
+    low_rank_tile_spectra,
     restrict_streams,
 )
 from furax.mapmaking.config import (
     GapsConfig,
     HealpixConfig,
     LandscapeConfig,
+    LowRankNoiseFitConfig,
     MapMakingConfig,
     NoiseFitConfig,
     WeightingConfig,
@@ -169,6 +171,35 @@ def test_noise_fit_with_pca_fill_ignores_the_dropped_detectors():
     assert_allclose(fit(x.at[0].add(drift))[1:], expected[1:], rtol=1e-6)
     # the dropped detector still has a fit of its own
     assert_allclose(expected[0], 1, rtol=0.2)
+
+
+@pytest.mark.parametrize('fill', ['linear', 'pca'])
+def test_low_rank_spectra_fill_the_gaps(fill):
+    """The flagged samples do not enter the low-rank fit, unless they are not filled."""
+    n_dets, n_samples, fs = 4, 2**13, 10.0
+    config = MapMakingConfig(
+        weighting=WeightingConfig(
+            mode=WeightingMode.LOW_RANK,
+            fitting=NoiseFitConfig(fill=fill),
+            low_rank=LowRankNoiseFitConfig(bin_edges=(0.5, 1.0, 1.8)),
+        ),
+        detector_tile_size=0,
+        fft_friendly_sample_count=True,
+    )
+    tod_format = TODFormat((n_dets, n_samples), jnp.float64)
+    valid = jnp.ones((n_dets, n_samples), bool).at[:, 1_000:1_100].set(False)
+    noise = jnp.where(valid, jax.random.normal(jax.random.key(0), (n_dets, n_samples)), 1e6)
+    data = _fit_data(noise, n_samples, fs) | {ReaderField.VALID_SAMPLE_MASKS: valid}
+    padding = {ReaderField.SAMPLE_DATA: jnp.array([0, 0])}
+
+    def level():
+        _, white, _ = low_rank_tile_spectra(data, config, tod_format, padding, fs, None)
+        return white
+
+    # unit variance per sample
+    assert_allclose(level(), 1, rtol=0.1)
+    config.weighting.fitting.fill = None
+    assert jnp.all(level() > 100)
 
 
 def _fit_data(tod, n_samples, fs):

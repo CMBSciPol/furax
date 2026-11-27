@@ -23,7 +23,8 @@ from furax import (
     SymmetricBandToeplitzOperator,
     tree,
 )
-from furax.core import BlockRowOperator
+from furax.core import BlockRowOperator, LowRankFourierOperator
+from furax.linalg import CGSolver
 from furax.obs import TODFormat
 from furax.obs.landscapes import LocalStokesLandscape, StokesLandscape
 from furax.obs.pointing import PointingOperator
@@ -42,14 +43,21 @@ from .config import (
 )
 from .gap_filling import fill_gaps_pca, interpolate_gaps
 from .noise import (
+    LowRankModesOperator,
+    LowRankNoiseModel,
+    ModesCore,
     NoiseModel,
     OneOverFNoiseModel,
     WhiteNoiseModel,
+    fourier_inverse_covariance,
+    low_rank_modes,
     periodogram,
     toeplitz_inverse_covariance,
     window_valid_fraction,
 )
+from .noise.lowrank import _low_rank_spectra
 from .templates import TemplateOperator, build_templates
+from .templates.fit import TemplateFit
 from .templates.gram import BlockGram, factor, template_gram
 from .templates.pomme import PommeProjectionOperator
 from .weight import MarginalizedWeightOperator, NestedWeightOperator, WeightOperator
@@ -136,6 +144,10 @@ class Tile:
     r"""The acquisition $H S^\top$ from the selected pixels of the sky, the unknowns of the map;
     `None` until they are selected (see [`selected`][furax.mapmaking._tile.Tile.selected])."""
 
+    modes_core: ModesCore | None = None
+    r"""Under a low-rank noise model, the core $K$ of the correlated modes of its observation (see
+    [`modes`][furax.mapmaking._tile.Tile.modes]); `None` otherwise."""
+
     @classmethod
     def create(
         cls,
@@ -145,6 +157,8 @@ class Tile:
         landscape: StokesLandscape,
         use: Bool[Array, ''],
         gaps: GapSplines | None,
+        noise_model: LowRankNoiseModel | None = None,
+        bin_rate: float | None = None,
     ) -> Self:
         """The tile of the fields read for its detectors, without templates.
 
@@ -157,6 +171,9 @@ class Tile:
                 detectors is dropped.
             gaps: The spline model of the gaps, when they are explicit; a detector needing more
                 amplitudes than its budget is dropped.
+            noise_model: The low-rank noise model of its detectors, fitted beforehand from
+                their whole observation; by default, a model is fitted from the tile.
+            bin_rate: The sample rate in Hz at which the bins of `noise_model` are placed.
         """
         R, P = acquisition_factors(data, config, landscape)
         tod_format = _tod_format(R.out_structure)
@@ -169,8 +186,19 @@ class Tile:
         # a per-sample mask (det, samp) broadcasts right-aligned over the leading Stokes axis of a
         # demodulated TOD (stokes, det, samp)
         M = MaskOperator.from_boolean_mask(mask & kept[:, None], in_structure=tod_format.structure)
-        noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples, mask, kept)
-        W = _weight_operator(noise_model, M, config, tod_format, sample_rate)
+        W: WeightOperator | NestedWeightOperator
+        if noise_model is None:
+            noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples, mask, kept)
+            W = _weight_operator(noise_model, M, config, tod_format, sample_rate)
+        else:
+            assert bin_rate is not None
+            sample_rate = _sample_rate(data[ReaderField.TIMESTAMPS])
+            # the correlations across detectors are marginalized over the whole observation, not
+            # weighted in a tile (see `Tile.modes`)
+            Ninv = fourier_inverse_covariance(
+                noise_model.decoupled(), tod_format.structure, bin_rate
+            )
+            W = WeightOperator.create(Ninv, M)
         F = (
             PommeProjectionOperator(config.pomme_tau, in_structure=tod_format.structure)
             if config.pomme_tau is not None
@@ -212,6 +240,39 @@ class Tile:
         the normal system. The acquisition from the full sky is kept, for a sky given on it.
         """
         return replace(self, H_S=self.R @ self.P.with_landscape(pixels))
+
+    def modes(self) -> AbstractLinearOperator:
+        r"""$T_t^\top D_t^{-1} P_t$: from the TOD to the amplitudes of the correlated modes.
+
+        Under a low-rank noise model $N = D + V G V^\dagger$, the weight of a tile is that of the
+        diagonal $D$, which couples no detectors (see
+        [`system_weight`][furax.mapmaking._tile.Tile.system_weight]), and the correlated modes
+        $T$ (see [`LowRankModesOperator`][furax.mapmaking.noise.LowRankModesOperator]) couple
+        the tiles of the observation: $N^{-1} = D^{-1} - D^{-1} T K T^\top D^{-1}$, $K$ the
+        [`modes_core`][furax.mapmaking._tile.Tile.modes_core]. $P_t$ is the mask $M_t$, the
+        identity with explicit gaps, which leave the weight unmasked. The amplitudes are
+        `(frequency, mode, 2)`, summed over the tiles of the observation.
+        """
+        T, inverse_diagonal, P = self.low_rank_weight()
+        # D⁻¹ T as modes of their own: one FFT, rather than D⁻¹'s pair and then T's
+        return T.weighted_by(inverse_diagonal.diagonal).T @ P
+
+    def low_rank_weight(
+        self,
+    ) -> tuple[LowRankModesOperator, LowRankFourierOperator, AbstractLinearOperator]:
+        r"""The modes $T_t$, $D_t^{-1}$ and $P_t$ of the low-rank weight $W'_t = P_t D_t^{-1} P_t$.
+
+        See [`modes`][furax.mapmaking._tile.Tile.modes].
+        """
+        assert isinstance(self.noise_model, LowRankNoiseModel)
+        # the low-rank weight is never nested, and has neither implicit templates nor Pomme
+        assert isinstance(self.W, WeightOperator) and self.implicit is None
+        assert isinstance(self.F, IdentityOperator)
+        inverse_diagonal = self.W.ninv
+        assert isinstance(inverse_diagonal, LowRankFourierOperator)
+        T = low_rank_modes(self.noise_model, self.tod_format.structure, self.bin_rate)
+        P = self.M if self.gaps is None else IdentityOperator(in_structure=self.W.in_structure)
+        return T, inverse_diagonal, P
 
     def joint(self) -> AbstractLinearOperator:
         r"""The joint operator $J_t$, from the unknowns to the TOD.
@@ -301,6 +362,13 @@ class Tile:
     def tod_format(self) -> TODFormat:
         """The format of the tile's TOD."""
         return _tod_format(self.H.out_structure)
+
+    @property
+    def bin_rate(self) -> float:
+        """Under a low-rank noise model, the sample rate in Hz at which its bins are placed."""
+        ninv = self.W.ninv
+        assert isinstance(ninv, LowRankFourierOperator)
+        return ninv.sample_rate
 
     @property
     def M(self) -> MaskOperator:
@@ -393,8 +461,8 @@ def assemble_templates(
     )
 
     # The Grams are taken under the weight of the system (see `Tile.system_weight`), from
-    # `tile.W` and `tau`, when it is diagonal. A correlated weight couples samples, which the
-    # Grams cannot take. The templates are then all explicit (see `MapMakingConfig`), so their
+    # `tile.W` and `tau`, when it is diagonal. A correlated weight couples samples or detectors,
+    # which the Grams cannot take. The templates are then all explicit (see `MapMakingConfig`), so their
     # Grams only precondition the solve and set its ridge: those under the zero-lag white
     # weight serve.
     pomme_tau = config.pomme_tau
@@ -517,6 +585,8 @@ def _noise_model(
     )
     if config.weighting.mode == WeightingMode.IDENTITY:
         return WhiteNoiseModel.from_std(jnp.ones(lead, dtype=tod_format.dtype), fs), fs
+    if config.weighting.mode == WeightingMode.LOW_RANK:
+        raise ValueError('the low-rank noise model is fitted over whole observations, not a tile')
     if config.weighting.source != NoiseSource.FIT:
         fits = data[ReaderField.NOISE_MODEL_FITS]  # (*lead, 4), already a plain array
         noise_model = OneOverFNoiseModel(*jnp.moveaxis(fits, -1, 0))
@@ -528,27 +598,44 @@ def _noise_model(
     # the flags of a detector apply to its streams
     valid = jnp.broadcast_to(valid, shape)
     padding = (0, tod_format.n_samples - n_samples)
-    if fit_config.fill is None:
-        # the flagged samples hold data, with their share of the white noise
-        f, psd, in_window = periodogram(samples, fs=fs, padding=padding)
-        fraction = 1.0
-    else:
-        # without noise: the fits divide out the share of the white noise the gaps lack
-        f, psd, in_window = periodogram(interpolate_gaps(samples, valid), fs=fs, padding=padding)
-        fraction = window_valid_fraction(~valid, padding=padding)
     fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
+    filled = _filled_for_fit(samples, valid, kept, fs, fhwp, padding, fit_config)
+    f, psd, in_window = periodogram(filled, fs=fs, padding=padding)
+    # the flagged samples hold data, with their share of the white noise, unless they are filled:
+    # without noise, the fits then divide out the share of the white noise the gaps lack
+    fraction = 1.0 if fit_config.fill is None else window_valid_fraction(~valid, padding=padding)
     keep = in_window & _fit_frequencies(f, fs, fhwp, fit_config)
-    if fit_config.fill == 'pca':
-        # the modes weight the detectors by their inverse white variance, from the linear fill;
-        # a detector of zero level, or not kept, is left out of the modes
-        white = WhiteNoiseModel.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)
-        sigma = white.sigma
-        weights = jnp.where(kept, 1 / jnp.where(sigma > 0, sigma, jnp.inf) ** 2, 0)
-        filled = fill_gaps_pca(samples, valid, weights, n_modes=fit_config.pca_modes)
-        f, psd, _ = periodogram(filled, fs=fs, padding=padding)
     model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
     model = model_class.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)
     return model, fs
+
+
+def _filled_for_fit(
+    samples: Float[Array, '*channels samp'],
+    valid: Bool[Array, '*channels samp'],
+    kept: Bool[Array, ' det'],
+    sample_rate: Float[Array, ''],
+    hwp_frequency: Float[Array, ''],
+    padding: tuple[Any, Any],
+    config: NoiseFitConfig,
+) -> Float[Array, '*channels samp']:
+    """The samples a noise fit takes, those not `valid` filled as `config.fill` says.
+
+    The PCA fill weights the detectors by their inverse white variance, fitted on the linear fill;
+    a detector of zero level, or not `kept`, is left out of its modes. The samples in `padding`
+    are ignored.
+    """
+    if config.fill is None:
+        return samples
+    linear = interpolate_gaps(samples, valid)
+    if config.fill == 'linear':
+        return linear
+    f, psd, in_window = periodogram(linear, fs=sample_rate, padding=padding)
+    keep = in_window & _fit_frequencies(f, sample_rate, hwp_frequency, config)
+    fraction = window_valid_fraction(~valid, padding=padding)
+    sigma = WhiteNoiseModel.fit(f, psd, keep=keep, valid_fraction=fraction, config=config).sigma
+    weights = jnp.where(kept, 1 / jnp.where(sigma > 0, sigma, jnp.inf) ** 2, 0)
+    return fill_gaps_pca(samples, valid, weights, n_modes=config.pca_modes)
 
 
 def _weight_operator(
@@ -627,3 +714,94 @@ def _hwp_frequency(
     """The rotation frequency of the HWP, from its angles at `timestamps`."""
     # Note that the reader extrapolates hwp_angles in the padded region, keeping hwp freq constant
     return (jnp.unwrap(hwp_angles)[-1] - hwp_angles[0]) / jnp.ptp(timestamps) / (2 * jnp.pi)
+
+
+def low_rank_tile_spectra(
+    data: Any,
+    config: MapMakingConfig,
+    tod_format: TODFormat,
+    padding: Any,
+    sample_rate: float,
+    temperature: Float[Array, 'det samp'] | None,
+) -> tuple[Array, Array, Array]:
+    """What the low-rank noise fit takes of the channels of a tile, and the samples of its observation.
+
+    Returns the spectrum and the white level of each channel (see
+    [`_low_rank_spectra`][furax.mapmaking.noise.lowrank._low_rank_spectra]), streams then detectors, and the
+    number of samples before the padding. With `deproject`, the TOD is first rid of its fit by the
+    templates, on the tile alone. Its flagged samples are then filled as
+    [`NoiseFitConfig.fill`][furax.mapmaking.config.NoiseFitConfig.fill] says.
+
+    Args:
+        data: The fields read for the tile's detectors.
+        config: The mapmaking configuration.
+        tod_format: The format of the tile's TOD.
+        padding: The padding widths of the fields.
+        sample_rate: The sample rate at which the bins of the model are placed, in Hz.
+        temperature: The I timestream, from which the T2P template is built; by default, the I
+            stream of the sample data.
+    """
+    fit_config = config.weighting.low_rank
+    _, n_real = real_extent(padding, (1, tod_format.n_samples))
+    tod = data[ReaderField.SAMPLE_DATA]
+    if fit_config.deproject and config.templates is not None:
+        tod = _deprojected_tod(data, config, tod_format, n_real, temperature)
+    samples = tod_format.as_array(tod)
+    shape = samples.shape
+    mask = _sample_mask(data, config)
+    n_detectors, _ = real_extent(padding, mask.shape)
+    over_flagged, _ = _dropped_detectors(mask, n_detectors, n_real, jnp.array(True), config, None)
+    fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
+    padding_widths = (0, tod_format.n_samples - n_real)
+    # the flags of a detector apply to its streams
+    valid = jnp.broadcast_to(mask, shape)
+    fitting = config.weighting.fitting
+    samples = _filled_for_fit(
+        samples, valid, ~over_flagged, jnp.asarray(sample_rate), fhwp, padding_widths, fitting
+    )
+    spectra, level = _low_rank_spectra(
+        samples.reshape(-1, tod_format.n_samples), sample_rate, n_real, fit_config
+    )
+    return spectra, level, n_real
+
+
+def _deprojected_tod(
+    data: Any,
+    config: MapMakingConfig,
+    tod_format: TODFormat,
+    n_real: Int[Array, ''],
+    temperature: Float[Array, 'det samp'] | None,
+) -> PyTree[Array]:
+    r"""The TOD less its fit by every configured template, $d - T \hat a$.
+
+    The amplitudes are fitted by least squares under a white weight: each channel's inverse
+    variance, from its sample-to-sample differences, on its valid samples. The fit only shapes the
+    data the noise is estimated from, so a loose tolerance serves.
+    """
+    assert config.templates is not None
+    explicit, implicit = build_templates(
+        config.templates, data, tod_format, temperature=temperature
+    )
+    operator = TemplateOperator({**explicit, **implicit})
+    tod = data[ReaderField.SAMPLE_DATA]
+    samples = tod_format.as_array(tod)  # (stream, det, sample)
+    valid = _sample_mask(data, config) & (jnp.arange(tod_format.n_samples) < n_real)
+    pairs = valid[..., 1:] & valid[..., :-1]
+    steps = jnp.where(pairs, jnp.diff(samples, axis=-1), 0)
+    variance = jnp.sum(steps**2, axis=-1) / jnp.maximum(2 * pairs.sum(axis=-1), 1)
+    inverse = jnp.where(variance > 0, 1 / jnp.where(variance > 0, variance, 1), 0)
+    channel_weight = tod_format.diagonal(inverse[..., None].astype(samples.dtype))
+    sample_weight = tod_format.diagonal(valid[None].astype(samples.dtype))
+    weight = channel_weight @ sample_weight
+    fit = TemplateFit(
+        operator,
+        weight,
+        regularization=config.templates.regularization,
+        batch_size=config.templates.gram_batch_size,
+        solver=CGSolver(rtol=1e-4, max_steps=_DEPROJECTION_STEPS),
+    )
+    return tree.sub(tod, fit.model(fit(tod).solution))
+
+
+_DEPROJECTION_STEPS = 50
+"""The most conjugate gradient steps of the template fit that precedes the low-rank noise fit."""

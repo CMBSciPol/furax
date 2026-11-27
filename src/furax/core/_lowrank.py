@@ -248,3 +248,10 @@ class LowRankFourierOperator(AbstractLinearOperator):
         n_frequencies = n_samples // 2 + 1
         inner = [int(np.ceil(edge * n_samples / self.sample_rate)) for edge in self.edges]
         return [0, *(min(max(i, 0), n_frequencies) for i in inner), n_frequencies]
+
+
+def mode_power(
+    modes: Inexact[Array, '*coupled channel mode'], core: Inexact[Array, 'coupled mode mode']
+) -> Float[Array, 'coupled channel']:
+    r"""The diagonal of $V_b G_b V_b^\dagger$ in each bin, the modes given per bin or once."""
+    return jnp.sum((modes @ core) * jnp.conj(modes), axis=-1).real

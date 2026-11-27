@@ -17,6 +17,7 @@ from furax.core import StackedEnsemble, lift
 
 from ._tile import DROP_REASONS, SHARED_TEMPLATES, TEMPLATES
 from .layout import TilePlacement
+from .noise import LowRankNoiseModel, NoiseModel
 
 
 def template_amplitudes(
@@ -84,7 +85,7 @@ def noise_parameters(
     per_bucket = []
     for tiles in buckets:
         # the parameters of the detectors are held per tile: `(tile, ..., detector)`
-        noise = lift(lambda tile: tile.noise_model, tiles)
+        noise = lift(lambda tile: _reported(tile.noise_model), tiles)
         leaves, _ = jax.tree_util.tree_flatten_with_path(placement.gather(noise.stacked))
         per_bucket.append(
             {
@@ -102,3 +103,11 @@ def noise_parameters(
 def _parameter_name(path: tuple[Any, ...]) -> str:
     """The name of a leaf of a noise model, from its path: `sigma`, or `<key>/sigma` if nested."""
     return '/'.join(str(getattr(k, 'name', getattr(k, 'key', k))) for k in path)
+
+
+def _reported(noise_model: NoiseModel) -> NoiseModel:
+    """The model whose parameters are reported: the white one of a low-rank model.
+
+    The parameters of a low-rank model are not held per detector, but per bin and mode.
+    """
+    return noise_model.white() if isinstance(noise_model, LowRankNoiseModel) else noise_model

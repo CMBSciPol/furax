@@ -275,6 +275,28 @@ class GappyGroundObservation(FakeGroundObservation):
         return mask
 
 
+class CorrelatedGroundObservation(GappyGroundObservation):
+    """Gappy ground observation whose detectors share two red common modes, over white noise."""
+
+    def get_tods(self, out: np.ndarray | None = None) -> Float[np.ndarray, 'dets samps']:
+        rng = np.random.default_rng(self._seed)
+        n, k = self._n_samples, self._n_dets
+        f = np.fft.rfftfreq(n, 1 / self._sample_rate)
+        red = np.fft.irfft(np.fft.rfft(rng.normal(size=(2, n))) / np.maximum(f, 0.05) ** 1.5, n=n)
+        red /= red.std(axis=-1, keepdims=True)
+        tods = rng.normal(size=(k, n)) + 3 * rng.normal(size=(k, 2)) @ red
+        return self._scaled_tod(tods.astype(np.float32), 1.0, out)
+
+
+class CorrelatedLazyGroundObservation(FakeLazyObservation):
+    """File-free lazy wrapper around :class:`CorrelatedGroundObservation`."""
+
+    interface_class = CorrelatedGroundObservation
+
+    def get_data(self, requested_fields=None) -> CorrelatedGroundObservation:
+        return CorrelatedGroundObservation(**self._kwargs)
+
+
 class FakeLazyGroundObservation(FakeLazyObservation):
     """File-free lazy wrapper around :class:`FakeGroundObservation`."""
 
@@ -363,7 +385,8 @@ def probe_normal_system(maker: MapMakingRun, seed: int = 0) -> tuple[dict, dict]
         valid = maker.pixel_selection(totals.hit_map, BJ.blocks)
         S = IndexOperator((..., *jnp.where(valid)), in_structure=maker.landscape.structure)
         pixels = LocalStokesLandscape.from_boolean_mask(maker.landscape, valid)
-        system = MapMakingSystem.create([selected(t, pixels) for t in buckets], totals.rhs, S, BJ)
+        selected_buckets = [selected(t, pixels) for t in buckets]
+        system = MapMakingSystem.create(selected_buckets, totals.rhs, S, BJ)
         x = tree.normal_like(system.A.in_structure, jax.random.key(seed))
         per_tile = [k for k in buckets[0].template.kinds if AMPLITUDE_STRIDES[k] == 1]
         x |= {kind: tree.zeros_like(x[kind]) for kind in per_tile}

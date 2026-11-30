@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LowRankNoiseModel`, the noise covariance $D_b + V G_b V^\dagger$ in frequency bins across the detectors of an observation, and `WeightingMode.LOW_RANK`, which weights the mapmaker with it, its modes marginalized over each observation (#TBD)
 - `BinnedNoiseModel`, the decoupled term of a `LowRankNoiseModel`; their exact operators `fourier_covariance` and `fourier_inverse_covariance`, and `low_rank_modes` and `modes_core` (#TBD)
 - `MapMakingConfig.diagnostics` reports the residual χ² of each detector and observation, per frequency band, and the residual map (#TBD)
+- Building blocks of the mapmaker on one observation, in `furax.mapmaking`: `ObservationData.read`, `model_fields`, `noise_fit_input`, `fit_noise`, `observation_tile`, `residual_components` and `observation_statistics`; `MapMakingRun.tile_unknowns` gives what a run solved for, as the tile of an observation reads it (#TBD)
+- `LowRankNoiseModel.summary`: the modes and powers of a low-rank noise model in each frequency bin (#TBD)
+- `furax.mapmaking.templates.t2p_field`: the polarization field over the focal plane of shared T2P amplitudes (#TBD)
 
 ### Changed
 

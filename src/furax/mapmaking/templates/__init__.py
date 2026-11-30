@@ -21,14 +21,22 @@ from ._builders import (
     required_reader_fields,
     spline_drift_templates,
     spline_hwp_synchronous_templates,
+    t2p_field,
+    t2p_field_functions,
     t2p_templates,
     wafer_groups,
     winding_couplings,
+    winding_exponents,
+    winding_fields,
     zernike_couplings,
 )
 from ._operator import Template, TemplateOperator
 
 __all__ = [
+    't2p_field',
+    't2p_field_functions',
+    'winding_exponents',
+    'winding_fields',
     'Template',
     'TemplateOperator',
     'GLOBAL_TEMPLATE_NAMES',

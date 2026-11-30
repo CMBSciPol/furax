@@ -4,6 +4,7 @@ from ._base import NoiseModel
 from .binned import BinnedNoiseModel
 from .fourier import fourier_covariance, fourier_inverse_covariance
 from .lowrank import (
+    LowRankFitSummary,
     LowRankModesOperator,
     LowRankNoiseModel,
     ModesCore,
@@ -19,6 +20,7 @@ from .white import WhiteNoiseModel
 __all__ = [
     'BinnedNoiseModel',
     'LowRankModesOperator',
+    'LowRankFitSummary',
     'LowRankNoiseModel',
     'ModesCore',
     'NoiseModel',

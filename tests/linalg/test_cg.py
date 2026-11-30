@@ -73,6 +73,21 @@ class TestCGBasic:
         true = jnp.linalg.norm(b - matrix @ result.solution)
         assert_allclose(result.residuals[5], true, rtol=1e-8)
 
+    @pytest.mark.parametrize(
+        ('where', 'n_steps'), [('rhs', 0), ('preconditioner', 1)], ids=['rhs', 'preconditioner']
+    )
+    def test_stops_on_a_residual_that_is_not_finite(self, where, n_steps):
+        A, b, _ = _diagonal_system()
+        poisoned = b.at[0].set(jnp.nan)
+        if where == 'rhs':
+            result = cg(A, poisoned, max_steps=20)
+        else:
+            M = DiagonalOperator(poisoned, in_structure=as_structure(b))
+            result = cg(A, b, preconditioner=M, max_steps=20)
+        assert int(result.num_steps) == n_steps
+        assert not bool(result.converged)
+        assert np.isnan(result.residuals[n_steps])
+
     def test_custom_x0(self):
         A, b, _ = _diagonal_system()
         x0 = jax.random.normal(jax.random.key(0), b.shape, dtype=b.dtype)

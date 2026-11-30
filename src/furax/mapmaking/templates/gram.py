@@ -321,10 +321,13 @@ def factor(
             assert gram.marginal is not None
             inverse = _two_level(matrix, gram.marginal, gram.coarse, regularization, batch_size)
             parts.append(_FactorPart(inverse, gram.global_.layout))
-        elif gram.marginal is not None:
+        elif gram.marginal is not None or matrix.bands is None:
+            # All border: a field over the focal plane seen by fewer detectors than it has modes
+            # is singular, which the pseudo-inverse handles and Cholesky does not.
             assert matrix.corner is not None  # a marginalized block is all border
+            marginal = jnp.zeros_like(matrix.corner) if gram.marginal is None else gram.marginal
             structure = BorderedBandedMatrix(corner=matrix.corner).in_structure
-            inverse = _absorbed_inverse(matrix.corner, gram.marginal, regularization, structure)
+            inverse = _absorbed_inverse(matrix.corner, marginal, regularization, structure)
             parts.append(_FactorPart(inverse, gram.global_.layout))
         else:
             parts.append(_FactorPart(matrix.cholesky(), gram.global_.layout))

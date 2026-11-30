@@ -25,7 +25,8 @@ class CGResult(NamedTuple):
             (max_steps + 1,). The entries past `num_steps` are zero.
         num_steps: Number of CG steps taken.
         converged: Whether the residual norm met the tolerance `atol + rtol * ||b||`. False
-            when the solve ran out of steps or stopped on negative curvature.
+            when the solve ran out of steps, stopped on negative curvature, or stopped on a
+            residual that is not finite.
     """
 
     solution: PyTree[Num[Array, '...']]
@@ -92,7 +93,8 @@ def cg(
     Convergence is declared when ``||r|| <= atol + rtol * ||b||``. With ``atol``
     and ``rtol`` both 0 the criterion is never met and the solver runs for exactly
     ``max_steps`` steps; otherwise it stops early once the residual is small enough,
-    and ``max_steps`` is only a ceiling. ``A`` is assumed positive definite; negative
+    and ``max_steps`` is only a ceiling. The solver also stops as soon as the residual is not
+    finite. ``A`` is assumed positive definite; negative
     curvature is handled per ``negative_curvature``.
 
     Args:
@@ -345,7 +347,9 @@ def _cg_loop(
     residuals = jnp.zeros(max_steps + 1).at[0].set(r0_norm)
 
     def cond_fn(c: _CGCarry) -> Array:
-        return ~c.converged & ~c.truncated & (c.step < max_steps)
+        # a non-finite residual never recovers: stop rather than run out the steps
+        finite = jnp.isfinite(c.residuals[c.step])
+        return ~c.converged & ~c.truncated & finite & (c.step < max_steps)
 
     def body_fn(c: _CGCarry) -> _CGCarry:
         x, r, p, rz, i = c.x, c.r, c.p, c.rz, c.step

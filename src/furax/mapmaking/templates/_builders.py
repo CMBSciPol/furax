@@ -370,28 +370,9 @@ def t2p_templates(
         return {'t2p': Template(basis, tod_format, streams=streams)}
     xi, eta, gamma = _focal_plane_angles(data)
     joint = config.joint_qu
-    if config.quadrupole_order is None:
-        assert config.zernike_order is not None  # guaranteed by the test above
-        coupling = zernike_couplings(
-            xi,
-            eta,
-            gamma,
-            config.zernike_order,
-            config.zernike_radius,
-            streams=streams if joint else None,
-        )
-    else:
-        coupling = winding_couplings(
-            xi,
-            eta,
-            gamma,
-            config.quadrupole_order,
-            config.zernike_radius,
-            decentred=config.decentred,
-            uniform=config.decentred,
-            streams=streams if joint else None,
-        )
-    coupling = coupling.astype(tod_format.dtype)
+    coupling = polarization_field_couplings(
+        t2p_field_functions(config, xi, eta), gamma, streams=streams if joint else None
+    ).astype(tod_format.dtype)
     # one common field for the detectors; its own for each stream unless Q and U share one
     template = Template(
         basis,
@@ -401,6 +382,65 @@ def t2p_templates(
         coupling=coupling if joint else coupling[None],
     )
     return {'t2p': template}
+
+
+def t2p_field(
+    config: T2PConfig,
+    xi: Float[Array, ' *point'],
+    eta: Float[Array, ' *point'],
+    amplitudes: Float[Array, '*batch mode'],
+) -> Complex[Array, '...']:
+    r"""The polarization field over the focal plane of T2P amplitudes shared by the detectors.
+
+    The leakage of the detector at $(\xi, \eta)$ of polarization angle $\gamma$ is
+    $\mathrm{Re}(e^{2i\gamma} P)$ on Q and, with `config.joint_qu`, $\mathrm{Im}(e^{2i\gamma} P)$
+    on U. The modes of the amplitudes, last, are pairs $(a_k, b_k)$ over the functions $F_k$ of
+    [`t2p_field_functions`][furax.mapmaking.templates.t2p_field_functions], in their order. With
+    `config.joint_qu`, Q and U share them and $P = \sum_k (a_k + i b_k) F_k$; otherwise each
+    stream has its own, and its field is $P = \sum_k (a_k - i b_k) F_k$.
+
+    Args:
+        config: The T2P options, with `quadrupole_order` or `zernike_order`.
+        xi: The first focal-plane coordinate of the points, in radians.
+        eta: The second focal-plane coordinate of the points, in radians.
+        amplitudes: The amplitudes, such as those a run solved for, the modes last.
+
+    Returns:
+        The field, `(*batch, *point)`.
+    """
+    functions = t2p_field_functions(config, xi, eta)  # (*point, field)
+    pairs = amplitudes.reshape(*amplitudes.shape[:-1], -1, 2)
+    sign = 1 if config.joint_qu else -1
+    c = jax.lax.complex(pairs[..., 0], sign * pairs[..., 1])  # (..., field)
+    return jnp.tensordot(c, functions, axes=((-1,), (-1,)))
+
+
+def t2p_field_functions(
+    config: T2PConfig, xi: Float[Array, ' *point'], eta: Float[Array, ' *point']
+) -> Complex[Array, '*point field']:
+    r"""The functions $F_k$ of the focal plane that the T2P polarization field combines.
+
+    With `config.quadrupole_order`, they are those of
+    [`winding_fields`][furax.mapmaking.templates.winding_fields]; with
+    `config.zernike_order`, the Zernike polynomials of
+    [`zernike_vander`][furax.math.zernike.zernike_vander].
+
+    Raises:
+        ValueError: If `config` sets neither `quadrupole_order` nor `zernike_order`.
+    """
+    radius = config.zernike_radius
+    if config.quadrupole_order is not None:
+        return winding_fields(
+            xi,
+            eta,
+            config.quadrupole_order,
+            radius,
+            decentred=config.decentred,
+            uniform=config.decentred,
+        )
+    if config.zernike_order is not None:
+        return zernike_vander(xi / radius, eta / radius, config.zernike_order)
+    raise ValueError('the T2P leakage has no field: set quadrupole_order or zernike_order')
 
 
 def common_mode_templates(
@@ -550,17 +590,31 @@ def winding_couplings(
         ValueError: If `radial_order` is below 1, or `streams` names a stream other than `'q'` and
             `'u'`.
     """
+    fields = winding_fields(xi, eta, radial_order, radius, decentred=decentred, uniform=uniform)
+    return polarization_field_couplings(fields, gamma, streams=streams)
+
+
+def winding_fields(
+    xi: Float[Array, ' *point'],
+    eta: Float[Array, ' *point'],
+    radial_order: int,
+    radius: float,
+    *,
+    decentred: bool = True,
+    uniform: bool = True,
+) -> Complex[Array, '*point field']:
+    r"""The monomials $\zeta^p \bar\zeta^q$ of [`winding_couplings`][], at focal-plane points.
+
+    They are in the order of [`winding_exponents`][], with $\zeta = (-\eta - i\xi) / R$.
+
+    Raises:
+        ValueError: If `radial_order` is below 1.
+    """
     if radial_order < 1:
         raise ValueError(f"'radial_order' must be >= 1, got {radial_order}")
     zeta = (-eta - 1j * xi) / radius
-    fields = jnp.stack(
-        [
-            zeta**p * jnp.conj(zeta) ** q
-            for p, q in _winding_exponents(radial_order, decentred, uniform)
-        ],
-        axis=-1,
-    )
-    return polarization_field_couplings(fields, gamma, streams=streams)
+    exponents = winding_exponents(radial_order, decentred, uniform)
+    return jnp.stack([zeta**p * jnp.conj(zeta) ** q for p, q in exponents], axis=-1)
 
 
 def polynomial_couplings(
@@ -646,8 +700,16 @@ def polarization_field_couplings(
     return couplings.reshape(*couplings.shape[:-2], -1)
 
 
-def _winding_exponents(radial_order: int, decentred: bool, uniform: bool) -> list[tuple[int, int]]:
-    r"""The powers `(p, q)` of the monomials $\zeta^p \bar\zeta^q$ of `winding_couplings`."""
+def winding_exponents(radial_order: int, decentred: bool, uniform: bool) -> list[tuple[int, int]]:
+    r"""The powers `(p, q)` of the monomials $\zeta^p \bar\zeta^q$ of `winding_couplings`, in order.
+
+    They are ordered by degree $p + q$, then by number of turns $p - q$: for `radial_order` 1,
+    decentred and uniform, $1, \zeta, \zeta^2$.
+
+    Examples:
+        >>> winding_exponents(1, decentred=True, uniform=True)
+        [(0, 0), (1, 0), (2, 0)]
+    """
     exponents = [(j + 2, j) for j in range(radial_order)]
     if decentred:
         exponents += [(j + 1, j) for j in range(radial_order)]

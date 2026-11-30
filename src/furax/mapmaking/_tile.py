@@ -283,6 +283,20 @@ class Tile:
         P = self.M if self.gaps is None else IdentityOperator(in_structure=self.W.in_structure)
         return T, inverse_diagonal, P
 
+    def observation_weight(self) -> AbstractLinearOperator:
+        r"""The weight $W = P D^{-1} P - B^\top K B$ of a tile that holds its whole observation.
+
+        It is the inverse low-rank noise, the correlated modes marginalized over the observation,
+        as the tiles of an observation are weighted together in the normal system (see
+        [`weight`][furax.mapmaking._bucket.weight]): $P$ is $P_t$ of
+        [`low_rank_weight`][furax.mapmaking._tile.Tile.low_rank_weight],
+        $B = T^\top D^{-1} P$ the [`modes`][furax.mapmaking._tile.Tile.modes] and $K$ the
+        [`modes_core`][furax.mapmaking._tile.Tile.modes_core].
+        """
+        assert self.modes_core is not None  # a low-rank noise model, its core set
+        B = self.modes()
+        return (self.system_weight() - B.T @ self.modes_core @ B).reduce()
+
     def joint(self) -> AbstractLinearOperator:
         r"""The joint operator $J_t$, from the unknowns to the TOD.
 
@@ -683,14 +697,47 @@ def low_rank_tile_spectra(
         shared_amplitudes: The amplitudes of the templates the detectors share, fitted over the
             observation; `None` without such templates.
     """
-    fit_config = config.weighting.low_rank
+    samples, n_real = low_rank_fit_input(
+        data, config, tod_format, padding, temperature, shared_amplitudes
+    )
+    spectra, level = _low_rank_spectra(samples, sample_rate, n_real, config.weighting.low_rank)
+    return spectra, level, n_real
+
+
+def low_rank_fit_input(
+    data: Any,
+    config: MapMakingConfig,
+    tod_format: TODFormat,
+    padding: Any,
+    temperature: Float[Array, 'det samp'] | None,
+    shared_amplitudes: PyTree[Array] | None = None,
+) -> tuple[Float[Array, 'channel sample'], Int[Array, '']]:
+    """The samples the low-rank noise model is fitted from, and how many precede the padding.
+
+    They are those of [`LowRankNoiseModel.fit`][furax.mapmaking.noise.LowRankNoiseModel.fit]:
+    every channel, streams then detectors, every sample, flagged or not, the padding included.
+    With `deproject`, the TOD is first rid of its fit by the templates: those the detectors share
+    with `shared_amplitudes`, fitted over the whole observation (see
+    [`shared_deprojection`][furax.mapmaking._tile.shared_deprojection]), then each detector's
+    own, by least squares under the weight of
+    [`deprojection_templates`][furax.mapmaking._tile.deprojection_templates].
+
+    Args:
+        data: The fields read for the detectors, as
+            [`model_fields`][furax.mapmaking._pass.model_fields] returns them.
+        config: The mapmaking configuration.
+        tod_format: The format of their TOD.
+        padding: The padding widths of the fields.
+        temperature: The I timestream, from which the T2P template is built; by default, the I
+            stream of the sample data.
+        shared_amplitudes: The amplitudes of the templates the detectors share, fitted over the
+            observation; `None` without such templates.
+    """
     _, n_real = real_extent(padding, (1, tod_format.n_samples))
     tod = data[ReaderField.SAMPLE_DATA]
-    if fit_config.deproject and config.templates is not None:
+    if config.weighting.low_rank.deproject and config.templates is not None:
         tod = _deprojected_tod(data, config, tod_format, n_real, temperature, shared_amplitudes)
-    samples = tod_format.as_array(tod).reshape(-1, tod_format.n_samples)
-    spectra, level = _low_rank_spectra(samples, sample_rate, n_real, fit_config)
-    return spectra, level, n_real
+    return tod_format.as_array(tod).reshape(-1, tod_format.n_samples), n_real
 
 
 def shared_deprojection(
@@ -718,7 +765,7 @@ def shared_deprojection(
         observation shares; `None` for those without templates.
     """
     _, n_real = real_extent(padding, (1, tod_format.n_samples))
-    parts = _deprojection_parts(data, config, tod_format, n_real, temperature)
+    parts = deprojection_templates(data, config, tod_format, n_real, temperature)
     assert config.templates is not None  # deprojection comes with templates
     templates = config.templates
     tod = data[ReaderField.SAMPLE_DATA]
@@ -753,7 +800,7 @@ def _deprojected_tod(
     samples. The fit only shapes the data the noise is estimated from, so a loose tolerance serves.
     """
     assert config.templates is not None
-    parts = _deprojection_parts(data, config, tod_format, n_real, temperature)
+    parts = deprojection_templates(data, config, tod_format, n_real, temperature)
     tod = data[ReaderField.SAMPLE_DATA]
     for templates in (parts.shared, parts.global_):
         if templates is not None:
@@ -772,7 +819,7 @@ def _deprojected_tod(
     return tree.sub(tod, fit.model(fit(tod).solution))
 
 
-class _DeprojectionParts(NamedTuple):
+class DeprojectionTemplates(NamedTuple):
     """The templates of the deprojection before the low-rank fit, by kind, and its weight.
 
     A template operator is `None` without templates of its kind.
@@ -789,14 +836,28 @@ class _DeprojectionParts(NamedTuple):
     samples."""
 
 
-def _deprojection_parts(
+def deprojection_templates(
     data: Any,
     config: MapMakingConfig,
     tod_format: TODFormat,
-    n_real: Int[Array, ''],
+    n_real: Int[Array, ''] | int,
     temperature: Float[Array, 'det samp'] | None,
-) -> _DeprojectionParts:
-    """The templates of the deprojection before the low-rank fit, and its weight."""
+) -> DeprojectionTemplates:
+    """The configured templates, by kind of amplitudes, and the white weight they are fitted under.
+
+    They are those the TOD is rid of before the low-rank noise fit. Any of them is fitted to a TOD
+    `d` by [`TemplateFit`][furax.mapmaking.templates.fit.TemplateFit], as in
+    `TemplateFit(parts.local, parts.weight)(d)`.
+
+    Args:
+        data: The fields read for the detectors, as
+            [`model_fields`][furax.mapmaking._pass.model_fields] returns them.
+        config: The mapmaking configuration, with templates.
+        tod_format: The format of their TOD.
+        n_real: The samples before the padding, which the weight alone covers.
+        temperature: The I timestream, from which the T2P template is built; by default, the I
+            stream of the sample data.
+    """
     assert config.templates is not None
     explicit, implicit = build_templates(
         config.templates, data, tod_format, temperature=temperature
@@ -811,7 +872,7 @@ def _deprojection_parts(
     channel_weight = tod_format.diagonal(inverse[..., None].astype(samples.dtype))
     sample_weight = tod_format.diagonal(valid[None].astype(samples.dtype))
     weight = (channel_weight @ sample_weight).reduce()
-    return _DeprojectionParts(
+    return DeprojectionTemplates(
         of_kind.get(TEMPLATES), of_kind.get(SHARED_TEMPLATES), of_kind.get(GLOBAL_TEMPLATES), weight
     )
 

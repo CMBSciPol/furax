@@ -3,12 +3,12 @@
 import itertools
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jaxtyping import Array, Bool, Complex, Float, Inexact, Key, PyTree
+from jaxtyping import Array, Bool, Complex, Float, Inexact, Int, Key, PyTree
 
 from furax import AbstractLinearOperator, symmetric
 from furax.core import LowRankFourierOperator
@@ -36,6 +36,19 @@ _TRACY_WIDOM_VALUES = (0.4501, 0.9793, 2.0234, 3.2724)
 
 # The diagonal of a channel never falls below this fraction of its measured power in a bin.
 _DIAGONAL_FLOOR = 1e-2
+
+
+class LowRankFitSummary(NamedTuple):
+    """Per-bin statistics of a low-rank noise model (see [`LowRankNoiseModel.summary`][])."""
+
+    n_modes: Int[Array, ' bin']
+    """The number of modes of nonzero power."""
+    top_power: Float[Array, ' bin']
+    """The largest power of the modes, the diagonal of the core $G_b$."""
+    diagonal_quantiles: Float[Array, 'bin 3']
+    """The 0, 1 and 50 % quantiles of the diagonal $D_b$ over the white level of each channel."""
+    weight_quantiles: Float[Array, 'bin 3']
+    """The 50, 99 and 100 % quantiles of the diagonal of $N^{-1}$ over its zero-lag value."""
 
 
 @jax.tree_util.register_dataclass
@@ -185,6 +198,29 @@ class LowRankNoiseModel(NoiseModel):
         $N^{-1}(f)$ over the frequencies up to Nyquist.
         """
         return _white_of_zero_lag(self._zero_lag(), self.sample_rate, self.lead)
+
+    def summary(self, alive: Bool[Array, ' channel'] | None = None) -> LowRankFitSummary:
+        """Per-bin statistics of the model, over the live channels, by default all of them.
+
+        The diagonal is compared with the white level of each channel, that of the last bin.
+        """
+        n_uncoupled = self.diagonal.shape[0] - self.core.shape[0]
+        core_diagonal = jnp.diagonal(self.core, axis1=1, axis2=2)
+        core_diagonal = jnp.pad(core_diagonal, ((0, n_uncoupled), (0, 0)))
+        if alive is None:
+            alive = jnp.ones(self.diagonal.shape[1], bool)
+        whitened = jnp.where(alive, self.diagonal / self.diagonal[-1], jnp.nan)
+        weight = self.inverse_covariance(
+            jax.ShapeDtypeStruct((self.diagonal.shape[1], 1), self.diagonal.dtype)
+        )
+        weight_diagonal = _diagonal_power(weight.diagonal, weight.modes, weight.core)
+        ratio = jnp.where(alive, weight_diagonal / self._zero_lag(), jnp.nan)
+        return LowRankFitSummary(
+            n_modes=jnp.sum(core_diagonal > 0, axis=1),
+            top_power=jnp.max(core_diagonal, axis=1),
+            diagonal_quantiles=jnp.nanquantile(whitened, jnp.array([0.0, 0.01, 0.5]), axis=1).T,
+            weight_quantiles=jnp.nanquantile(ratio, jnp.array([0.5, 0.99, 1.0]), axis=1).T,
+        )
 
     @classmethod
     def fit(
@@ -505,7 +541,7 @@ def _fit_low_rank_spectra(
     model = replace(model, zero_lag=model._zero_lag())
     # Decided when the fit is traced: no host callback unless the record would be logged
     if logger.isEnabledFor(logging.DEBUG):
-        jax.debug.callback(_log_fit, *_fit_summary(model, level, alive))
+        jax.debug.callback(_log_fit, *model.summary(alive))
     return model
 
 
@@ -527,31 +563,6 @@ def _diagonal_power(
 ) -> Float[Array, 'bin channel']:
     """Per-channel power of each bin; the bins past the modes are uncoupled."""
     return diagonal.at[: core.shape[0]].add(mode_power(modes, core))
-
-
-def _fit_summary(
-    model: LowRankNoiseModel, level: Float[Array, ' channel'], alive: Bool[Array, ' channel']
-) -> tuple[Array, ...]:
-    """Per-bin statistics of a fit, over the live channels, for the debug log.
-
-    Returns the number of modes kept, the largest mode power over the diagonal, the quantiles
-    (0, 1, 50 %) of the diagonal over the white level, and the quantiles (50, 99, 100 %) of the
-    weight's diagonal over its zero-lag value, which the block-Jacobi preconditioner uses.
-    """
-    n_uncoupled = model.diagonal.shape[0] - model.core.shape[0]
-    core_diagonal = jnp.pad(jnp.diagonal(model.core, axis1=1, axis2=2), ((0, n_uncoupled), (0, 0)))
-    n_modes = jnp.sum(core_diagonal > 0, axis=1)
-    top_power = jnp.max(core_diagonal, axis=1)
-    whitened = jnp.where(alive, model.diagonal / level, jnp.nan)
-    diagonal_q = jnp.nanquantile(whitened, jnp.array([0.0, 0.01, 0.5]), axis=1).T
-    weight = model.inverse_covariance(
-        jax.ShapeDtypeStruct((model.diagonal.shape[1], 1), model.diagonal.dtype)
-    )
-    weight_diagonal = _diagonal_power(weight.diagonal, weight.modes, weight.core)
-    zero_lag = model._zero_lag()
-    ratio = jnp.where(alive, weight_diagonal / zero_lag, jnp.nan)
-    ratio_q = jnp.nanquantile(ratio, jnp.array([0.5, 0.99, 1.0]), axis=1).T
-    return n_modes, top_power, diagonal_q, ratio_q
 
 
 def _log_fit(n_modes: Array, top_power: Array, diagonal_q: Array, ratio_q: Array) -> None:

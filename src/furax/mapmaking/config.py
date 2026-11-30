@@ -1712,3 +1712,26 @@ class MapMakingConfig:
     def dtype(self) -> DTypeLike:
         """The floating-point dtype used throughout the pipeline, per `double_precision`."""
         return jnp.float64 if self.double_precision else jnp.float32
+
+    @property
+    def minimum_buffer_samples(self) -> int:
+        """The fewest samples the configured TOD operators accept in an observation's buffer."""
+        minimum = self.pomme_tau if self.pomme_tau is not None else 1
+        if self.weighting.mode == WeightingMode.TOEPLITZ:
+            correlation_length = self.weighting.correlation_length
+            if self.gaps.treatment == GapTreatment.FILL:
+                # The constrained realization embeds the symmetric band in a circulant kernel.
+                correlation_length = 2 * correlation_length - 1
+            minimum = max(minimum, correlation_length)
+        return minimum
+
+    def bridge_samples(self, sample_rate: float | None) -> int:
+        """The padding after the data of an observation, for the circulant low-rank weight to wrap.
+
+        See [`CirculantBridgeConfig`][]. The sample rate, in Hz, is only read under a low-rank
+        weight with a bridge.
+        """
+        if self.weighting.mode != WeightingMode.LOW_RANK or self.weighting.low_rank.bridge is None:
+            return 0
+        assert sample_rate is not None
+        return max(math.ceil(self.weighting.low_rank.bridge.length * sample_rate), 4)

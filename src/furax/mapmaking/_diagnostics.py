@@ -23,10 +23,11 @@ from jaxtyping import Array, Float, PyTree
 from furax import tree
 from furax.core._lowrank import rfft_folds
 
-from ._tile import Tile
+from ._tile import GAPS, Tile
 from .config import DiagnosticsConfig
 from .noise import LowRankNoiseModel
 from .noise.binned import _bin_bounds
+from .templates import TemplateOperator
 
 
 def tile_statistics(
@@ -84,6 +85,89 @@ def tile_statistics(
         share = _band_sums(ones, tile.sample_rate, n, diagnostics.bands)[:, None, None]
         out['band_samples'] = share * out['good']
     return out
+
+
+def observation_statistics(
+    tile: Tile, tod: PyTree[Array], unknowns: dict[str, Any], diagnostics: DiagnosticsConfig
+) -> dict[str, Array]:
+    r"""The residual statistics of a tile that holds its whole observation.
+
+    They are the mapmaker's (see [`tile_statistics`][]): under a low-rank noise model, the
+    $\chi^2$ are those of each channel once the correlated modes are fitted out, and
+    `modes_chi2` and `modes_samples` those of the modes (see [`modes_statistics`][]). They are sums
+    over the samples: the tables of [`MapMakingResults`][furax.mapmaking.MapMakingResults] divide
+    those of the channels by `good`, and that of the modes by `modes_samples`.
+
+    Args:
+        tile: The tile, such as that of [`observation_tile`][furax.mapmaking.observation_tile].
+        tod: Its TOD.
+        unknowns: What was solved for, as the tile reads it (see
+            [`MapMakingRun.tile_unknowns`][furax.mapmaking.MapMakingRun.tile_unknowns]).
+        diagnostics: The statistics to compute, such as `DiagnosticsConfig(bands=(0.003, 0.01))`
+            for the $\chi^2$ in the bands below 0.003 Hz, from 0.003 to 0.01 Hz, and above.
+    """
+    out = tile_statistics(tile, tod, unknowns, diagnostics)
+    if 'modes' not in out:
+        return out
+    assert tile.modes_core is not None  # a low-rank noise model, its core set
+    z = tile.modes_core(out.pop('modes'))
+    correction = statistics_correction(tile, out.pop('low'), z, diagnostics)
+    model = tile.noise_model
+    modes = modes_statistics(z[None], model.core[None], model, tile.tod_format.n_samples)
+    return (
+        out
+        | {name: value[0] for name, value in modes.items()}
+        | {name: out[name] - value for name, value in correction.items()}
+    )
+
+
+def residual_components(
+    tile: Tile, tod: PyTree[Array], unknowns: dict[str, Any]
+) -> dict[str, PyTree[Array]]:
+    r"""The TOD of a tile, split into what the solution fits of it and the rest.
+
+    The data $d$ is the sum of the TODs of the unknowns, $J \hat x$ (see
+    [`Tile.joint`][furax.mapmaking._tile.Tile.joint]), split by block, and of the residual. With
+    explicit gaps, the data is masked: the gap amplitudes stand for the flagged samples. Under a
+    low-rank noise model, the residual on the samples of the weight, $P r$, is split further into
+    its correlated modes $T z$, $z = K T^\top D^{-1} P r$, which the weight marginalizes over the
+    observation, and the rest, whose $\chi^2$ under $D^{-1}$ is that of the channels.
+
+    Args:
+        tile: The tile, such as that of [`observation_tile`][furax.mapmaking.observation_tile],
+            the core of its modes that of its whole observation.
+        tod: Its TOD.
+        unknowns: What was solved for, as the tile reads it (see
+            [`MapMakingRun.tile_unknowns`][furax.mapmaking.MapMakingRun.tile_unknowns]).
+
+    Returns:
+        TODs keyed `'data'`; `'map'`, the scanned sky; each template by its name, and `'gaps'`
+        with explicit gaps; `'modes'` under a low-rank noise model; and `'residual'`, what none
+        of them fits.
+    """
+    # with explicit gaps, the data and every block but the gaps' are masked (see `Tile.joint`)
+    mask = (lambda x: x) if tile.gaps is None else tile.M
+    H = tile.H if tile.H_S is None else tile.H_S
+    components = {'data': mask(tod), 'map': mask(H(unknowns['map']))}
+    for kind, bundle in tile.explicit.items():
+        # each template by its own operator, the blocks of the operator of its kind
+        operator = bundle.operator
+        assert isinstance(operator, TemplateOperator)  # built by kind (see `assemble_templates`)
+        for name, template in operator.blocks.items():
+            components[name] = mask(template(unknowns[kind][name]))
+    if (gaps := tile.templates(GAPS)) is not None:
+        components[GAPS] = gaps.operator(unknowns[GAPS])
+    residual = components['data']
+    for name, component in components.items():
+        if name != 'data':
+            residual = tree.sub(residual, component)
+    if isinstance(tile.noise_model, LowRankNoiseModel):
+        assert tile.modes_core is not None  # set with the low-rank noise model
+        T, _, P = tile.low_rank_weight()
+        residual = P(residual)
+        components['modes'] = T(tile.modes_core(tile.modes()(residual)))
+        residual = tree.sub(residual, components['modes'])
+    return components | {'residual': residual}
 
 
 def statistics_correction(

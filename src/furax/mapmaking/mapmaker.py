@@ -1,21 +1,22 @@
 import logging
-import math
 import time
 from collections.abc import Collection, Sequence
 from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import polars as pl
 from jax.experimental import multihost_utils as mhu
-from jaxtyping import Array, Bool, Float, Integer, PyTree
+from jaxtyping import Array, Bool, Float, Int, Integer, PyTree
 
 import furax.linalg
 import furax.tree
 from furax.core import IndexOperator, StackedEnsemble, lift, map_reduce
+from furax.obs import TODFormat
 from furax.obs.landscapes import (
     HealpixLandscape,
     LocalStokesLandscape,
@@ -49,31 +50,42 @@ from ._pass import (
     PASS_REDUCTIONS,
     SHARED_FIT_REDUCTIONS,
     PassTotals,
+    assembled_tile,
     bucket_tiles,
     fit_kernel,
     fit_low_rank,
+    model_fields,
     pass_kernel,
     residual_kernel,
     shared_fit_amplitudes,
     shared_fit_kernel,
+    solve_shared_templates,
+    with_shared_gram_inverse,
 )
 from ._provenance import provenance
-from ._reader import ObservationReader, detector_tile_structure, tile_reads
+from ._reader import ObservationReader, ObservationRecord, detector_tile_structure, tile_reads
 from ._solve import MapMakingSystem
-from ._tile import AMPLITUDE_STRIDES, GLOBAL_TEMPLATES, Tile
+from ._tile import (
+    AMPLITUDE_STRIDES,
+    GLOBAL_TEMPLATES,
+    Tile,
+    low_rank_fit_input,
+    shared_deprojection,
+)
 from .config import (
     DiagnosticsConfig,
     GapTreatment,
     InjectionMode,
+    LowRankNoiseFitConfig,
     MapMakingConfig,
     NoiseSource,
     WeightingMode,
 )
 from .layout import TileBucket, TileLayout, TilePlacement
-from .noise import LowRankNoiseModel, ModesCore, bin_edges
+from .noise import LowRankNoiseModel, ModesCore, NoiseModel, bin_edges
 from .results import CONFIG_FILE, PROVENANCE_FILE, MapMakingResults, write_json
 from .templates import required_reader_fields
-from .templates.gram import factor_diagonal
+from .templates.gram import factor, factor_diagonal
 
 logger = logging.getLogger(__name__)
 
@@ -169,6 +181,10 @@ class MapMakingRun[T]:
         # Build the landscape and readers up front, outside a mesh context
         self.landscape = self.build_landscape()
         self.readers = self.build_readers(self.reader_fields)
+        self.unknowns: dict[str, Any] | None = None
+        """What the last [`make_maps`][furax.mapmaking.MapMakingRun.make_maps] solved for, as the
+        tiles hold it: the `'map'` on the full sky, and the amplitudes of each kind, one block per
+        bucket (see [`tile_unknowns`][furax.mapmaking.MapMakingRun.tile_unknowns])."""
 
     def make_maps(
         self, checkpoint_dir: str | Path | None = None, resume: bool = False
@@ -249,15 +265,16 @@ class MapMakingRun[T]:
                 None if checkpoint_dir is None else Path(checkpoint_dir),
                 resume,
             )
-            sky = solved.x['map']
+            sky = S.T(solved.x['map'])  # all sky pixels including those not estimated (zero)
             amplitudes = _report.template_amplitudes(buckets, solved.x, self.placement) or None
+            self.unknowns = solved.x | {'map': sky}
 
             statistics = residual_map = None
             if (diagnostics := self.config.diagnostics_config) is not None:
                 start = time.perf_counter()
                 scanned_sky = None if is_response else injected_sky
                 statistics, residual_rhs = self._residual_statistics(
-                    buckets, solved.x | {'map': S.T(sky)}, scanned_sky, diagnostics
+                    buckets, self.unknowns, scanned_sky, diagnostics
                 )
                 if residual_rhs is not None:
                     # binned under the white weight, the system of the block-Jacobi preconditioner
@@ -271,7 +288,7 @@ class MapMakingRun[T]:
 
         # Built only now, so that their copies are not held through the solve
         return MapMakingResults(
-            map=S.T(sky),  # all sky pixels including those not estimated (zero)
+            map=sky,
             icov=jnp.moveaxis(icov, [-2, -1], [0, 1]),  # (*pixels, ns, ns) → (ns, ns, *pixels)
             hit_map=jnp.where(valid_pixels, totals.hit_map, 0),  # excluded pixels have zero hits
             solver_stats=solved.solver_stats,
@@ -289,6 +306,48 @@ class MapMakingRun[T]:
                 None if diagnostics is None else _detector_statistics(statistics, diagnostics),
             ),
         )
+
+    def tile_unknowns(self, observation: int) -> dict[str, Any]:
+        """What the last solve found of the unknowns the tile of an observation reads.
+
+        They are those the [`joint`][furax.mapmaking._tile.Tile.joint] operator of its tile reads,
+        such as that of [`observation_tile`][furax.mapmaking.observation_tile]: the `'map'` on the
+        full sky, and the amplitudes of each kind of the tile, on the host.
+
+        Args:
+            observation: The index of the observation in the run.
+
+        Raises:
+            RuntimeError: If no solve has run.
+            ValueError: If the observation is split into several detector tiles.
+        """
+        if self.unknowns is None:
+            raise RuntimeError('no solve has run: call make_maps first')
+        for b, bucket in enumerate(self.layout.buckets):
+            segments = np.flatnonzero(bucket.segment_observations == observation)
+            if segments.size:
+                break
+        else:
+            raise ValueError(f'observation {observation} is in no bucket')
+        segment = int(segments[0])
+        tiles = bucket.tiles_of(segment)
+        if tiles.size != 1:
+            msg = (
+                f'observation {observation} spans {tiles.size} detector tiles; map it with '
+                'detector_tile_size=0 for its unknowns as one tile'
+            )
+            raise ValueError(msg)
+        out = {}
+        for kind, value in self.unknowns.items():
+            stride = AMPLITUDE_STRIDES.get(kind)  # the map is read whole, as stride None
+            if stride is None:
+                out[kind] = self.placement.gather(value)
+                continue
+            # only the tile's or observation's own entries leave the devices
+            i = int(tiles[0]) if stride == 1 else segment
+            sliced = self.placement.replicate(value[b], lambda x, i=i: x[i])
+            out[kind] = jax.tree.map(np.asarray, sliced)
+        return out
 
     def read_data(
         self, scanned_sky: StokesType | None = None
@@ -397,25 +456,19 @@ class MapMakingRun[T]:
         shapes = self._buffer_shapes
         failed = self._catalog.probe_failed
         return [
-            ObservationReader.from_observations(
+            _reader(
                 [self.observations[i] for i in bucket.observations],
-                requested_fields=required_fields,
-                stokes=self.config.read_stokes if self.config.demodulated else None,
-                dtype=self.config.dtype,
-                sample_dtype=jnp.float32,
-                shapes=[shapes[i].whole_tiles(bucket.tile_size) for i in bucket.observations],
-                known_failures=np.flatnonzero(failed[bucket.observations]).tolist(),
+                self.config,
+                required_fields,
+                [shapes[i].whole_tiles(bucket.tile_size) for i in bucket.observations],
+                np.flatnonzero(failed[bucket.observations]).tolist(),
             )
             for bucket in self.layout.buckets
         ]
 
     @property
     def reader_fields(self) -> set[str]:
-        rhs_fields = {ReaderField.METADATA, ReaderField.SAMPLE_DATA}
-        model_fields = Tile.required_reader_fields(self.config)
-        templates = self.config.templates
-        template_fields = set() if templates is None else required_reader_fields(templates)
-        return model_fields | rhs_fields | template_fields
+        return reader_fields(self.config)
 
     @property
     def n_observations(self) -> int:
@@ -733,29 +786,22 @@ class MapMakingRun[T]:
         """
         if not self._explicit_gaps:
             return [None] * len(self.layout.buckets)
-        gaps = self.config.gaps
-        assert gaps.max_flagged_fraction is not None  # required by GapsConfig
         probes = self._catalog.probes
+        names = self._catalog.names
         shapes = self._probe_shapes
         models: list[GapSplines | None] = []
         for b, bucket in enumerate(self.layout.buckets):
-            # an observation whose probe failed is not read
-            read = {i: p for i in bucket.observations if isinstance(p := probes[i], ProbeRecord)}
-            spacings = [self._knot_spacing(i, p) for i, p in read.items()]
-            spacing = min(spacings, default=1)
-            counts = [p.gap_amplitudes for p in read.values() if p.gap_amplitudes is not None]
-            if read and len(counts) == len(read) and set(spacings) == {spacing}:
-                budget = max(counts)
-            else:
-                budget = max(
-                    gap_budget(shapes[i].sample_count, gaps.max_flagged_fraction)
-                    for i in bucket.observations
-                )
-            budget = max(budget, 1)  # the basis indexes its slots: an empty budget has none
-            logger.info(
-                f'Bucket {b}: {budget} gap amplitudes per detector, knots every {spacing} samples'
+            gaps = _gap_splines(
+                self.config,
+                {names[i]: probes[i] for i in bucket.observations},
+                [shapes[i].sample_count for i in bucket.observations],
+                self._bridge(bucket),
             )
-            models.append(GapSplines(spacing, budget, *self._bridge(bucket)))
+            logger.info(
+                f'Bucket {b}: {gaps.budget} gap amplitudes per detector, knots every '
+                f'{gaps.spacing} samples'
+            )
+            models.append(gaps)
         return models
 
     def _bridge(self, bucket: TileBucket) -> tuple[int, float, float]:
@@ -765,17 +811,11 @@ class MapMakingRun[T]:
         without a bridge.
         """
         if not self._bridge_samples:
-            return 0, 1.0, 1.0
-        bridge = self.config.weighting.low_rank.bridge
-        assert bridge is not None
-        spacing = bridge.resolution * self._probed_sample_rate
-        envelope = bucket.envelope.sample_count
-        shortest = self._shortest(bucket)
-        slots = bridge_amplitudes(envelope - shortest, spacing, bridge.growth)
-        logger.info(
-            f'Bridge: {slots} amplitudes per channel over at most {envelope - shortest} samples'
-        )
-        return slots, spacing, bridge.growth
+            return 0, 1.0, 1.0  # the sample rate is probed only under a low-rank weight
+        padding = bucket.envelope.sample_count - self._shortest(bucket)
+        bridge = _bridge(self.config, padding, self._probed_sample_rate)
+        logger.info(f'Bridge: {bridge[0]} amplitudes per channel over at most {padding} samples')
+        return bridge
 
     def _shortest(self, bucket: TileBucket) -> int:
         """The samples of the shortest observation of a bucket, before their padding."""
@@ -787,13 +827,8 @@ class MapMakingRun[T]:
 
         See [`CirculantBridgeConfig`][furax.mapmaking.config.CirculantBridgeConfig].
         """
-        weighting = self.config.weighting
-        if (
-            weighting.mode != WeightingMode.LOW_RANK
-            or (bridge := weighting.low_rank.bridge) is None
-        ):
-            return 0
-        return max(math.ceil(bridge.length * self._probed_sample_rate), 4)
+        low_rank = self.config.weighting.mode == WeightingMode.LOW_RANK
+        return self.config.bridge_samples(self._probed_sample_rate if low_rank else None)
 
     @cached_property
     def _probed_sample_rate(self) -> float:
@@ -821,29 +856,15 @@ class MapMakingRun[T]:
         logger.info(f'Low-rank noise bins placed at the probed sample rate of {median:.6g} Hz')
         return median
 
-    def _knot_spacing(self, i: int, probe: ProbeRecord) -> int:
-        """The knot spacing of the explicit gaps of observation `i`, in samples."""
-        if probe.knot_spacing is None:
-            msg = (
-                f'Observation {self._catalog.names[i]}: explicit gaps need its sample rate, '
-                'which its probe does not report'
-            )
-            raise ValueError(msg)
-        return probe.knot_spacing
-
     @cached_property
     def _buffer_shapes(self) -> list[ObservationBufferShape]:
         """The shapes the buckets and the readers size their buffers from.
 
         These are the probed shapes, with the padding the circulant weight needs after the data.
         """
-        shapes = [
-            shape._replace(sample_count=shape.sample_count + self._bridge_samples)
-            for shape in self._probe_shapes
+        return [
+            buffer_shape(shape, self.config, self._bridge_samples) for shape in self._probe_shapes
         ]
-        if not self.config.fft_friendly_sample_count:
-            return shapes
-        return [shape.fft_friendly() for shape in shapes]
 
     @cached_property
     def _probe_shapes(self) -> list[ObservationBufferShape]:
@@ -853,29 +874,17 @@ class MapMakingRun[T]:
         accumulation. They inherit the largest successful probe shape so they cannot form an
         undersized bucket of their own.
 
-        The sample count is raised to `_minimum_buffer_samples`, so the buckets and the readers
-        size their buffers identically.
+        The sample count is raised to `MapMakingConfig.minimum_buffer_samples`, so the buckets and
+        the readers size their buffers identically.
         """
         rows = self._catalog.probed
         failed = self._catalog.probe_failed
         rows[failed] = rows[~failed].max(axis=0) if np.any(~failed) else (1, 1, 0)
-        minimum_samples = self._minimum_buffer_samples
+        minimum_samples = self.config.minimum_buffer_samples
         return [
             ObservationBufferShape(int(row[0]), max(int(row[1]), minimum_samples), int(row[2]))
             for row in rows
         ]
-
-    @property
-    def _minimum_buffer_samples(self) -> int:
-        """Smallest sample envelope accepted by the configured TOD operators."""
-        minimum = self.config.pomme_tau if self.config.pomme_tau is not None else 1
-        if self.config.weighting.mode == WeightingMode.TOEPLITZ:
-            correlation_length = self.config.weighting.correlation_length
-            if self.config.gaps.treatment == GapTreatment.FILL:
-                # The constrained realization embeds the symmetric band in a circulant kernel.
-                correlation_length = 2 * correlation_length - 1
-            minimum = max(minimum, correlation_length)
-        return minimum
 
     @cached_property
     def _catalog(self) -> ObservationCatalog:
@@ -896,32 +905,386 @@ class MapMakingRun[T]:
         for i in range(jax.process_index(), self.n_observations, n_proc):
             try:
                 probe = self.observations[i].probe(need_intervals, rate, count_gaps)
-                local[i] = self._probe_record(probe)
+                local[i] = _probe_record(probe, self.config)
             except Exception as error:
                 logger.exception('Probe of observation %d failed', i)
                 local[i] = f'{type(error).__name__}: {error}'
         names = [observation.name for observation in self.observations]
         return ObservationCatalog(names, gather_rows(local))
 
-    def _probe_record(self, probe: ObservationProbe) -> ProbeRecord:
-        """What the run keeps of a probe: its shape, and what the explicit gaps derive from it.
-
-        The knot spacing follows from the probed sample rate. With `ExplicitGapsConfig.probe`, the
-        amplitudes the probed good ranges need at that spacing are counted.
-        """
-        spacing = count = None
-        if self._explicit_gaps and probe.sample_rate is not None:
-            gaps = self.config.gaps
-            spacing = knot_spacing(gaps.explicit.resolution, probe.sample_rate)
-            if gaps.explicit.probe and probe.good_ranges is not None:
-                assert gaps.max_flagged_fraction is not None  # required by explicit gaps
-                count = max_gap_amplitudes(probe.good_ranges, spacing, gaps.max_flagged_fraction)
-        return ProbeRecord(probe.shape, spacing, count, probe.sample_rate)
-
     @property
     def _explicit_gaps(self) -> bool:
         """Whether the gaps are explicit, their amplitudes solved for with the map."""
         return self.config.gap_treatment == GapTreatment.EXPLICIT
+
+
+class ObservationData(NamedTuple):
+    """The fields read of one observation, as the mapmaker reads them.
+
+    It is the starting point of the building blocks of the mapmaker on one observation:
+    [`model_fields`][furax.mapmaking.model_fields] to the TOD the model sees,
+    [`fit_noise`][furax.mapmaking.fit_noise] and
+    [`observation_tile`][furax.mapmaking.observation_tile] to its noise model and its model.
+    """
+
+    data: dict[str, Any]
+    """The fields, keyed by [`ReaderField`][furax.mapmaking.ReaderField]: the TOD
+    `(stream, det, samp)` as a `Stokes` under `sample_data`, the valid-sample mask `(det, samp)`,
+    the timestamps from zero, and the detector quaternions among them."""
+    padding: Any
+    """The padding widths of each field: the samples after the data that the low-rank weight
+    needs and an FFT-friendly length adds."""
+    record: ObservationRecord
+    """The names of the detectors, in the order of the detector axis, and their quaternions."""
+    probe: ObservationProbe
+    """What the probe of the observation reported: its shape and sample rate, and the good
+    ranges explicit gaps are budgeted from."""
+
+    @classmethod
+    def read(cls, observation: AbstractLazyObservation[Any], config: MapMakingConfig) -> Self:
+        """Read the fields of one observation the mapmaker reads, padded as it pads them.
+
+        Raises:
+            RuntimeError: If the observation cannot be read.
+        """
+        fields = reader_fields(config)
+        explicit = config.gap_treatment == GapTreatment.EXPLICIT
+        probe = observation.probe(
+            ReaderField.SCANNING_INTERVALS in fields,
+            sample_rate=True,
+            good_ranges=explicit and config.gaps.explicit.probe,
+        )
+        assert probe.sample_rate is not None  # requested
+        if ReaderField.WAFER_SLOTS in observation.interface_class.AVAILABLE_READER_FIELDS:
+            fields.add(ReaderField.WAFER_SLOTS)
+        shape = buffer_shape(probe.shape, config, config.bridge_samples(probe.sample_rate))
+        reader = _reader([observation], config, fields, [shape])
+        data, padding, valid = reader.read_host(0)
+        if not valid:
+            raise RuntimeError(f'Could not read {observation.name}: {reader.errors[0]}')
+        return cls(data, padding, reader.records[0], probe)
+
+    @property
+    def sample_rate(self) -> float:
+        """The sample rate, in Hz."""
+        assert self.probe.sample_rate is not None  # probed by `read`
+        return self.probe.sample_rate
+
+    @property
+    def n_samples(self) -> int:
+        """The samples of the observation, before the padding."""
+        return self.probe.shape.sample_count
+
+    @property
+    def detectors(self) -> pl.DataFrame:
+        """One row per detector: `name`, focal-plane `xi`, `eta`, `gamma` in radians, `wafer`.
+
+        The wafer slot is null when the observation does not report it.
+        """
+        table = detector_table({0: self.record}).drop('observation', 'detector')
+        wafer = self.data.get(ReaderField.WAFER_SLOTS)
+        return table.with_columns(
+            wafer=None if wafer is None else pl.Series(wafer[:, 0].tolist(), dtype=pl.Int32)
+        )
+
+
+def _reader[T](
+    observations: Sequence[AbstractLazyObservation[T]],
+    config: MapMakingConfig,
+    fields: Collection[str],
+    shapes: list[ObservationBufferShape],
+    known_failures: list[int] | None = None,
+) -> ObservationReader[T]:
+    """The reader of `observations` into buffers of `shapes`, as the mapmaker reads them.
+
+    The TOD is read in float32, whatever the pipeline's dtype (see [`model_fields`][]).
+    """
+    return ObservationReader.from_observations(
+        observations,
+        requested_fields=fields,
+        stokes=config.read_stokes if config.demodulated else None,
+        dtype=config.dtype,
+        sample_dtype=jnp.float32,
+        shapes=shapes,
+        known_failures=known_failures,
+    )
+
+
+def reader_fields(config: MapMakingConfig) -> set[str]:
+    """The fields the mapmaker reads of each observation under `config`."""
+    templates = config.templates
+    template_fields = set() if templates is None else required_reader_fields(templates)
+    return (
+        {ReaderField.METADATA, ReaderField.SAMPLE_DATA}
+        | Tile.required_reader_fields(config)
+        | template_fields
+    )
+
+
+def buffer_shape(
+    probed: ObservationBufferShape, config: MapMakingConfig, bridge: int
+) -> ObservationBufferShape:
+    """The buffer an observation of `probed` shape is read into, with its padding.
+
+    Args:
+        probed: The shape of the observation.
+        config: The mapmaking configuration.
+        bridge: The padding of the low-rank weight (see `MapMakingConfig.bridge_samples`).
+    """
+    samples = max(probed.sample_count, config.minimum_buffer_samples) + bridge
+    shape = probed._replace(sample_count=samples)
+    return shape.fft_friendly() if config.fft_friendly_sample_count else shape
+
+
+def shared_template_amplitudes(
+    obs: ObservationData,
+    config: MapMakingConfig,
+    landscape: StokesLandscape,
+    sky: StokesType | None = None,
+) -> dict[str, Array] | None:
+    """The amplitudes of the templates the detectors share, fitted before the low-rank fit.
+
+    They are fitted over the whole observation, under the white weight of
+    [`deprojection_templates`][furax.mapmaking.deprojection_templates], each detector's own
+    templates marginalized. `None` without templates the detectors share.
+    """
+    fields = model_fields(obs.data, obs.padding, config, landscape, sky)
+    return _shared_template_amplitudes(obs, config, fields)
+
+
+def noise_fit_input(
+    obs: ObservationData,
+    config: MapMakingConfig,
+    landscape: StokesLandscape,
+    sky: StokesType | None = None,
+    *,
+    fit_config: LowRankNoiseFitConfig | None = None,
+) -> tuple[Float[Array, 'channel sample'], Int[Array, '']]:
+    """The samples the mapmaker fits the low-rank noise model of the observation from.
+
+    See [`low_rank_fit_input`][furax.mapmaking.low_rank_fit_input]: every sample, flagged or not,
+    the padding included; with `deproject`, rid of the configured templates. The channels are
+    stream-major: the samples reshape to `(stream, det, sample)` for a demodulated TOD. The second
+    output is the number of samples before the padding.
+
+    Args:
+        obs: The observation.
+        config: The mapmaking configuration.
+        landscape: The landscape of the maps.
+        sky: The sky to inject, if any (see [`model_fields`][furax.mapmaking.model_fields]).
+        fit_config: The fit options, in place of `config.weighting.low_rank`, e.g.
+            `replace(config.weighting.low_rank, deproject=False)`.
+    """
+    config = _with_fit_config(config, fit_config)
+    fields = model_fields(obs.data, obs.padding, config, landscape, sky)
+    return _noise_fit_input(obs, config, fields)
+
+
+def fit_noise(
+    obs: ObservationData,
+    config: MapMakingConfig,
+    landscape: StokesLandscape,
+    sky: StokesType | None = None,
+    *,
+    fit_config: LowRankNoiseFitConfig | None = None,
+    edges: tuple[float, ...] | None = None,
+) -> LowRankNoiseModel:
+    """The low-rank noise model of the observation, fitted as the mapmaker fits it.
+
+    Its channels are those of [`noise_fit_input`][furax.mapmaking.noise_fit_input], their shape
+    `lead`, `(stream, det)` for a demodulated TOD. Its bins are those of an observation alone in
+    its bucket; a bucket places them for its shortest observation, which `edges` reproduces with
+    `bin_edges(fit_config, sample_rate, n_shortest)` (see
+    [`bin_edges`][furax.mapmaking.noise.bin_edges]).
+
+    Args:
+        obs: The observation.
+        config: The mapmaking configuration.
+        landscape: The landscape of the maps.
+        sky: The sky to inject, if any (see [`model_fields`][furax.mapmaking.model_fields]).
+        fit_config: The fit options, in place of `config.weighting.low_rank`.
+        edges: The edges of the bins in Hz, in place of those of the observation alone.
+    """
+    config = _with_fit_config(config, fit_config)
+    fields = model_fields(obs.data, obs.padding, config, landscape, sky)
+    return _fit_noise(obs, config, landscape, fields, edges)
+
+
+def observation_tile(
+    obs: ObservationData,
+    config: MapMakingConfig,
+    landscape: StokesLandscape,
+    noise_model: PyTree[NoiseModel] | None = None,
+    sky: StokesType | None = None,
+) -> Tile:
+    """The model of the observation, as one detector tile of the mapmaker.
+
+    It has the pointing, mask, weight, templates and explicit gaps of the mapmaker's tiles, the
+    Grams of the templates the detectors share factored over the whole observation. Under a
+    low-rank noise model, the core of its correlated modes is that of the whole observation, and
+    [`Tile.observation_weight`][furax.mapmaking._tile.Tile.observation_weight] its weight. The
+    unknowns its [`joint`][furax.mapmaking._tile.Tile.joint] operator reads are those
+    [`MapMakingRun.tile_unknowns`][furax.mapmaking.MapMakingRun.tile_unknowns] gives of a run.
+
+    Args:
+        obs: The observation.
+        config: The mapmaking configuration.
+        landscape: The landscape of the maps.
+        noise_model: The noise model of the observation; by default, fitted as the mapmaker fits
+            it (see [`fit_noise`][furax.mapmaking.fit_noise] under a low-rank weight).
+        sky: The sky to inject, if any (see [`model_fields`][furax.mapmaking.model_fields]).
+    """
+    fields = model_fields(obs.data, obs.padding, config, landscape, sky)
+    data, tod_format, temperature = fields
+    if noise_model is None and config.weighting.mode == WeightingMode.LOW_RANK:
+        noise_model = _fit_noise(obs, config, landscape, fields)
+    gaps = None
+    if config.gap_treatment == GapTreatment.EXPLICIT:
+        n_samples = max(obs.n_samples, config.minimum_buffer_samples)
+        bridge = _bridge(config, tod_format.n_samples - n_samples, obs.sample_rate)
+        probe = _probe_record(obs.probe, config)
+        gaps = _gap_splines(config, {obs.record.name: probe}, [n_samples], bridge)
+    tile, gram, _ = assembled_tile(
+        data, obs.padding, config, landscape, True, gaps, noise_model, temperature
+    )
+    if gram is not None:
+        assert config.templates is not None  # a shared Gram comes with templates
+        tile = with_shared_gram_inverse(
+            tile, factor(gram, regularization=config.templates.regularization)
+        )
+    if isinstance(noise_model, LowRankNoiseModel):
+        tile = replace(tile, modes_core=noise_model.modes_core(tod_format.n_samples))
+    return tile
+
+
+def _shared_template_amplitudes(
+    obs: ObservationData, config: MapMakingConfig, fields: tuple[Any, TODFormat, Any]
+) -> dict[str, Array] | None:
+    """`shared_template_amplitudes` from the fields of `model_fields`."""
+    templates = config.templates
+    if templates is None or not templates.detectors_share_amplitudes:
+        return None
+    data, tod_format, temperature = fields
+    terms = shared_deprojection(data, config, tod_format, obs.padding, temperature)
+    coarse = None if terms['gram'] is None else terms['gram'].coarse
+    return solve_shared_templates(terms | {'coarse': coarse}, templates.regularization)
+
+
+def _noise_fit_input(
+    obs: ObservationData, config: MapMakingConfig, fields: tuple[Any, TODFormat, Any]
+) -> tuple[Float[Array, 'channel sample'], Int[Array, '']]:
+    """`noise_fit_input` from the fields of `model_fields`."""
+    data, tod_format, temperature = fields
+    shared = None
+    if config.weighting.low_rank.deproject:
+        shared = _shared_template_amplitudes(obs, config, fields)
+    return low_rank_fit_input(data, config, tod_format, obs.padding, temperature, shared)
+
+
+def _fit_noise(
+    obs: ObservationData,
+    config: MapMakingConfig,
+    landscape: StokesLandscape,
+    fields: tuple[Any, TODFormat, Any],
+    edges: tuple[float, ...] | None = None,
+) -> LowRankNoiseModel:
+    """`fit_noise` from the fields of `model_fields`."""
+    samples, n_real = _noise_fit_input(obs, config, fields)
+    fit_config = config.weighting.low_rank
+    n_detectors = obs.record.n_detectors
+    lead = (len(landscape.stokes), n_detectors) if config.demodulated else (n_detectors,)
+    if edges is None:
+        n_samples = max(obs.n_samples, config.minimum_buffer_samples)
+        edges = bin_edges(fit_config, obs.sample_rate, n_samples)
+    return LowRankNoiseModel.fit(
+        samples,
+        sample_rate=obs.sample_rate,
+        n_real=n_real,
+        edges=edges,
+        lead=lead,
+        config=fit_config,
+    )
+
+
+def _with_fit_config(
+    config: MapMakingConfig, fit_config: LowRankNoiseFitConfig | None
+) -> MapMakingConfig:
+    """`config` with the low-rank fit options `fit_config`, if given."""
+    if fit_config is None:
+        return config
+    return replace(config, weighting=replace(config.weighting, low_rank=fit_config))
+
+
+def _probe_record(probe: ObservationProbe, config: MapMakingConfig) -> ProbeRecord:
+    """What a run keeps of a probe: its shape, and what the explicit gaps derive from it.
+
+    The knot spacing follows from the probed sample rate. With `ExplicitGapsConfig.probe`, the
+    amplitudes the probed good ranges need at that spacing are counted.
+    """
+    spacing = count = None
+    if config.gap_treatment == GapTreatment.EXPLICIT and probe.sample_rate is not None:
+        gaps = config.gaps
+        spacing = knot_spacing(gaps.explicit.resolution, probe.sample_rate)
+        if gaps.explicit.probe and probe.good_ranges is not None:
+            assert gaps.max_flagged_fraction is not None  # required by explicit gaps
+            count = max_gap_amplitudes(probe.good_ranges, spacing, gaps.max_flagged_fraction)
+    return ProbeRecord(probe.shape, spacing, count, probe.sample_rate)
+
+
+def _gap_splines(
+    config: MapMakingConfig,
+    probes: dict[str, ProbeRecord | str],
+    sample_counts: list[int],
+    bridge: tuple[int, float, float],
+) -> GapSplines:
+    """The spline model of the explicit gaps of a bucket of observations.
+
+    The knot spacing, in samples, is `ExplicitGapsConfig.resolution` at the sample rates the
+    observations probed, the finest if they differ. The budget of amplitudes fits every
+    observation: the most amplitudes their probed good ranges need, when they all reported them
+    at that spacing, or else the bound that holds for any flags (see
+    [`gap_budget`][furax.mapmaking._gaps.gap_budget]).
+
+    Args:
+        config: The mapmaking configuration.
+        probes: The probe of each observation, by name; the error of a failed one, which is not
+            read.
+        sample_counts: The samples of each observation, before its padding.
+        bridge: The amplitude slots of the bridge, its knot spacing in samples and its growth.
+    """
+    max_flagged_fraction = config.gaps.max_flagged_fraction
+    assert max_flagged_fraction is not None  # required by GapsConfig
+    read = {name: p for name, p in probes.items() if isinstance(p, ProbeRecord)}
+    spacings = []
+    for name, probe in read.items():
+        if probe.knot_spacing is None:
+            msg = (
+                f'Observation {name}: explicit gaps need its sample rate, which its probe does '
+                'not report'
+            )
+            raise ValueError(msg)
+        spacings.append(probe.knot_spacing)
+    spacing = min(spacings, default=1)
+    counts = [p.gap_amplitudes for p in read.values() if p.gap_amplitudes is not None]
+    if read and len(counts) == len(read) and set(spacings) == {spacing}:
+        budget = max(counts)
+    else:
+        budget = max(gap_budget(n, max_flagged_fraction) for n in sample_counts)
+    budget = max(budget, 1)  # the basis indexes its slots: an empty budget has none
+    return GapSplines(spacing, budget, *bridge)
+
+
+def _bridge(config: MapMakingConfig, padding: int, sample_rate: float) -> tuple[int, float, float]:
+    """The amplitude slots of the bridge over `padding` samples, its knot spacing, its growth.
+
+    Without a bridge, no slots.
+    """
+    if not config.bridge_samples(sample_rate):
+        return 0, 1.0, 1.0
+    bridge = config.weighting.low_rank.bridge
+    assert bridge is not None  # bridge_samples is 0 without
+    spacing = bridge.resolution * sample_rate
+    return bridge_amplitudes(padding, spacing, bridge.growth), spacing, bridge.growth
 
 
 def _first_detectors(bucket: TileBucket) -> Array:

@@ -129,12 +129,10 @@ def pass_kernel(
     """
     low_rank = config.weighting.mode == WeightingMode.LOW_RANK
     fill_gaps = config.gap_treatment == GapTreatment.FILL
-    sky_landscape = landscape.with_stokes(config.read_stokes)
-    replaces = config.injection is not None and config.injection.mode == InjectionMode.REPLACE
 
     def kernel(member, sky):
         (data, padding, use), fitted = member if low_rank else (member, None)
-        data = _prepared(data, padding, sky, config, sky_landscape, replaces)
+        data = _prepared(data, padding, sky, config, landscape)
         noise_model = None if fitted is None else _tile_model(*fitted, data)
         tod = raw = data[ReaderField.SAMPLE_DATA]
         if fill_gaps:
@@ -166,12 +164,10 @@ def residual_kernel(
         landscape: The landscape of the maps.
         diagnostics: The statistics to compute.
     """
-    sky_landscape = landscape.with_stokes(config.read_stokes)
-    replaces = config.injection is not None and config.injection.mode == InjectionMode.REPLACE
 
     def kernel(member, sky, solution):
         (data, padding, _), (tile, amplitudes) = member
-        data, _, _ = _model_fields(data, padding, sky, config, landscape, sky_landscape, replaces)
+        data, _, _ = model_fields(data, padding, config, landscape, sky)
         tod = data[ReaderField.SAMPLE_DATA]
         return tile_statistics(tile, tod, solution | amplitudes, diagnostics)
 
@@ -197,15 +193,11 @@ def fit_kernel(
         capacity: The detectors of the arrays of an observation, a whole number of tiles.
         sample_rate: The sample rate at which the bins of the model are placed, in Hz.
     """
-    sky_landscape = landscape.with_stokes(config.read_stokes)
-    replaces = config.injection is not None and config.injection.mode == InjectionMode.REPLACE
 
     def kernel(member, sky):
         (data, padding, use), (start, *shared) = member
         shared_amplitudes = shared[0] if shared else None
-        data, tod_format, temperature = _model_fields(
-            data, padding, sky, config, landscape, sky_landscape, replaces
-        )
+        data, tod_format, temperature = model_fields(data, padding, config, landscape, sky)
         spectra, level, n_real = low_rank_tile_spectra(
             data, config, tod_format, padding, sample_rate, temperature, shared_amplitudes
         )
@@ -241,14 +233,10 @@ def shared_fit_kernel(
         config: The mapmaking configuration.
         landscape: The landscape of the maps.
     """
-    sky_landscape = landscape.with_stokes(config.read_stokes)
-    replaces = config.injection is not None and config.injection.mode == InjectionMode.REPLACE
 
     def kernel(member, sky):
         data, padding, use = member
-        data, tod_format, temperature = _model_fields(
-            data, padding, sky, config, landscape, sky_landscape, replaces
-        )
+        data, tod_format, temperature = model_fields(data, padding, config, landscape, sky)
         terms = shared_deprojection(data, config, tod_format, padding, temperature)
         gram = terms.pop('gram')
         coarse = None if gram is None else gram.coarse
@@ -280,35 +268,58 @@ def shared_fit_amplitudes(
     solved for on the device that holds it.
     """
     segments = StackedEnsemble(n_segments, outputs, policy=Policy(axis=axis))
-
-    def solve(member):
-        amplitudes = {}
-        if member['gram'] is not None:
-            inverse, _ = _factored(member['gram'], member['coarse'], regularization)
-            amplitudes |= inverse(member['rhs'])
-        if member['global_diagonal'] is not None:
-            inverse, _ = factor_diagonal(member['global_diagonal'], regularization=regularization)
-            amplitudes |= inverse(member['global_rhs'])
-        return amplitudes
-
-    amplitudes, _ = map_reduce(solve, segments, 1)
+    amplitudes, _ = map_reduce(
+        lambda member: solve_shared_templates(member, regularization), segments, 1
+    )
     return amplitudes
 
 
-def _model_fields(
+def solve_shared_templates(terms: dict[str, Any], regularization: float) -> dict[str, Array]:
+    """The amplitudes of the templates the detectors of an observation share, from their fit.
+
+    Args:
+        terms: The Gram and right-hand side of the fit over the whole observation, keyed as
+            [`SHARED_FIT_REDUCTIONS`][], the Gram without its coarse amplitudes, under `'coarse'`.
+        regularization: The relative ridge of the Gram.
+
+    Returns:
+        The amplitudes, by template name; empty without shared templates.
+    """
+    amplitudes = {}
+    if terms['gram'] is not None:
+        inverse, _ = _factored(terms['gram'], terms['coarse'], regularization)
+        amplitudes |= inverse(terms['rhs'])
+    if terms['global_diagonal'] is not None:
+        inverse, _ = factor_diagonal(terms['global_diagonal'], regularization=regularization)
+        amplitudes |= inverse(terms['global_rhs'])
+    return amplitudes
+
+
+def model_fields(
     data: dict[str, Any],
     padding: Any,
-    sky: StokesType | None,
     config: MapMakingConfig,
     landscape: StokesLandscape,
-    sky_landscape: StokesLandscape,
-    replaces: bool,
+    sky: StokesType | None = None,
 ) -> tuple[dict[str, Any], TODFormat, Array | None]:
-    """The fields of a tile for its model, its TOD format, and the I stream read for T2P.
+    """The fields read for the detectors of a tile or an observation, as their model sees them.
 
-    The I stream, read for the T2P template only, stays out of the model; `None` if not read.
+    The TOD is cast to the pipeline's dtype and, with an injection configured, the `sky` is
+    injected into it. The I stream, read for the T2P template only, is taken out of the TOD.
+
+    Args:
+        data: The fields read, as [`ObservationReader`][furax.mapmaking.ObservationReader] returns
+            them.
+        padding: Their padding widths.
+        config: The mapmaking configuration.
+        landscape: The landscape of the maps.
+        sky: The sky to inject, on the landscape of the Stokes components read; `None` for none.
+
+    Returns:
+        The fields, the format of their TOD, and the I stream taken out of it; `None` if the map
+        has an I component.
     """
-    data = _prepared(data, padding, sky, config, sky_landscape, replaces)
+    data = _prepared(data, padding, sky, config, landscape)
     tod = data[ReaderField.SAMPLE_DATA]
     temperature = None
     if config.read_stokes != landscape.stokes:
@@ -403,7 +414,7 @@ def bucket_tiles(
         return tiles
     inverses = _factor_shared_gram(shared['gram'], shared['coarse'], tiles, config)
     # structural: each ensemble keeps its leaves and strides, the inverses one per segment
-    joined = lift(_with_shared_gram_inverse, tiles, inverses)
+    joined = lift(with_shared_gram_inverse, tiles, inverses)
     return joined
 
 
@@ -424,7 +435,9 @@ def _contribution(
         temperature = data[ReaderField.SAMPLE_DATA].i
         data, tod = restrict_streams(data, tod, landscape.stokes)
     # Padding/failed observations contribute nothing
-    tile = Tile.create(data, padding, config, landscape, use, gaps, noise_model)
+    tile, gram, global_diagonal = assembled_tile(
+        data, padding, config, landscape, use, gaps, noise_model, temperature
+    )
 
     # Hit map = nearest-neighbour coverage of the sample mask
     hit_pointing = tile.P.as_stokes_i(interpolate=False)
@@ -432,13 +445,6 @@ def _contribution(
     # the mask as stored: (det, samp) even on a demodulated TOD, whose streams share it
     masked = jax.tree.leaves(tile.M.to_boolean_mask())[0]
     hits = jnp.int64(hit_pointing.T(StokesI(masked)).i)
-
-    gram = global_diagonal = None
-    if config.use_templates:
-        implicit, explicit, gram, global_diagonal = assemble_templates(
-            data, config, tile, temperature
-        )
-        tile = replace(tile, implicit=implicit, explicit=explicit)
 
     masked = None
     if config.gap_treatment == GapTreatment.FILL and not config.use_templates:
@@ -464,13 +470,51 @@ def _contribution(
     }
 
 
+def assembled_tile(
+    data: dict[str, Any],
+    padding: Any,
+    config: MapMakingConfig,
+    landscape: StokesLandscape,
+    use: Array | bool = True,
+    gaps: GapSplines | None = None,
+    noise_model: PyTree[NoiseModel] | None = None,
+    temperature: Array | None = None,
+) -> tuple[Tile, BlockGram | None, PyTree[Array] | None]:
+    """The tile of the fields read for its detectors, with its templates.
+
+    It is [`Tile.create`][furax.mapmaking._tile.Tile.create] joined to the templates of
+    [`assemble_templates`][furax.mapmaking._tile.assemble_templates]: those the detectors of the
+    observation share, and those every observation shares, without the inverse of their Gram,
+    which needs every tile of the observation, or of the run.
+
+    Args:
+        data: The fields, as [`model_fields`][] returns them.
+        padding: Their padding widths.
+        config: The mapmaking configuration.
+        landscape: The landscape of the maps.
+        use: Whether the tile contributes (see [`Tile.create`][furax.mapmaking._tile.Tile.create]).
+        gaps: The spline model of the gaps, when they are explicit.
+        noise_model: The noise model of the detectors; fitted from the tile by default.
+        temperature: The I timestream, from which the T2P template is built.
+
+    Returns:
+        The tile; its share of the Gram of the templates the detectors of its observation share,
+        and of the diagonal of that of the templates every observation shares, `None` without
+        them.
+    """
+    tile = Tile.create(data, padding, config, landscape, use, gaps, noise_model)
+    if not config.use_templates:
+        return tile, None, None
+    implicit, explicit, gram, global_diagonal = assemble_templates(data, config, tile, temperature)
+    return replace(tile, implicit=implicit, explicit=explicit), gram, global_diagonal
+
+
 def _prepared(
     data: dict[str, Any],
     padding: Any,
     sky: StokesType | None,
     config: MapMakingConfig,
-    sky_landscape: StokesLandscape,
-    replaces: bool,
+    landscape: StokesLandscape,
 ) -> dict[str, Any]:
     """The fields read for a tile, its TOD in the pipeline's dtype, with the sky injected, if any."""
     # The TOD is read in float32, whatever the pipeline's dtype
@@ -478,7 +522,8 @@ def _prepared(
     data = {**data, ReaderField.SAMPLE_DATA: tod}
     if sky is not None:  # the samples to inject into, per detector
         shape = jax.tree.leaves(tod)[0].shape
-        R, P = acquisition_factors(data, config, sky_landscape)
+        replaces = config.injection is not None and config.injection.mode == InjectionMode.REPLACE
+        R, P = acquisition_factors(data, config, landscape.with_stokes(config.read_stokes))
         data = inject(R @ P, sky, data, unpadded(padding, shape), replaces)
     return data
 
@@ -575,7 +620,7 @@ def _with_modes_core(tile: Tile, core: ModesCore) -> Tile:
     return replace(tile, modes_core=core)
 
 
-def _with_shared_gram_inverse(tile: Tile, inverse: tuple[AbstractLinearOperator, Any]) -> Tile:
+def with_shared_gram_inverse(tile: Tile, inverse: tuple[AbstractLinearOperator, Any]) -> Tile:
     """`tile` with the Gram of the templates its observation's detectors share factored."""
     shared = TemplateBundle(tile.explicit[SHARED_TEMPLATES].operator, *inverse)
     return replace(tile, explicit=tile.explicit | {SHARED_TEMPLATES: shared})

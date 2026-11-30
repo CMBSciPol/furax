@@ -6,7 +6,13 @@ their fits and the spectral estimates they are fitted on.
 
 from ._base import NoiseModel
 from .binned import BinnedNoiseModel
-from .lowrank import LowRankModesOperator, LowRankNoiseModel, ModesCore, bin_edges
+from .lowrank import (
+    LowRankFitSummary,
+    LowRankModesOperator,
+    LowRankNoiseModel,
+    ModesCore,
+    bin_edges,
+)
 from .one_over_f import OneOverFNoiseModel
 from .spectra import apodization_window, padding_aware_welch
 from .white import WhiteNoiseModel
@@ -15,6 +21,7 @@ __all__ = [
     'OneOverFNoiseModel',
     'BinnedNoiseModel',
     'LowRankModesOperator',
+    'LowRankFitSummary',
     'LowRankNoiseModel',
     'ModesCore',
     'NoiseModel',

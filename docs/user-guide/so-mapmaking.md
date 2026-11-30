@@ -123,3 +123,46 @@ srun ... furax-so-map --init-config "${CFGS[0]}" --proc-config "${CFGS[1]}" ...
 A patched config names the config it was staged from in a `furax_staged_from` entry, and the
 cache keys it as that config: runs with staged configs, wherever they are staged, and runs with
 the original configs share a cache.
+
+## Inspecting one observation in Python
+
+The mapmaker is also a set of building blocks that a Python session can run on one observation,
+on one device, with no `jax.distributed` setup: the same code its kernels run on the detector
+tiles of many observations. `lazy` below is the observation, e.g. the `LazyPreprocSOTODLibObservation`
+`furax-so-map` builds, and `config` the `MapMakingConfig`.
+
+```python
+from dataclasses import replace
+
+from furax.mapmaking import (
+    MultiObservationMapMaker,
+    ObservationData,
+    fit_noise,
+    model_fields,
+    observation_statistics,
+    observation_tile,
+    residual_components,
+)
+from furax.mapmaking.config import DiagnosticsConfig
+
+# the solve of the mapmaker on this observation alone, as one detector tile
+run = MultiObservationMapMaker(replace(config, detector_tile_size=0)).prepare([lazy])
+results = run.make_maps()
+unknowns = run.tile_unknowns(0)  # the map and amplitudes the tile of the observation reads
+
+obs = ObservationData.read(lazy, config)  # the fields the mapmaker reads, as plain arrays
+data, tod_format, temperature = model_fields(obs.data, obs.padding, config, run.landscape)
+tod = data['sample_data']
+model = fit_noise(obs, config, run.landscape)  # its low-rank noise model
+tile = observation_tile(obs, config, run.landscape, model)  # pointing, weight, templates, gaps
+
+parts = residual_components(tile, tod, unknowns)  # 'map', each template, 'gaps', 'modes', ...
+stats = observation_statistics(tile, tod, unknowns, DiagnosticsConfig(bands=(0.003, 0.03)))
+```
+
+The TODs of `residual_components` sum to the data; `parts['residual']` is what none of the sky,
+templates, gaps and correlated noise modes fits. `observation_statistics` gives the residual
+$\chi^2$ of each channel, and per band, summed over the samples: the tables of the results divide
+them by the number of good samples, `stats['good']`, and the $\chi^2$ of the modes by
+`stats['modes_samples']`. `model.summary()` gives the number of modes and the powers of the noise
+model in each frequency bin, and `tile.observation_weight()` its weight on the TOD.

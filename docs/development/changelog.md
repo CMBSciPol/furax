@@ -51,6 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PointingOperator.with_landscape` reads the same samples from the map of another landscape, through `AbstractSampler.with_landscape` (#505)
 - `NoiseModel.draw`: a stationary noise realization, for every noise model (#TBD)
 - `NoiseModel.decoupled`: the model without its correlations across channels, a `BinnedNoiseModel` for the low-rank model (#TBD)
+- Building blocks of the mapmaker on one observation, in `furax.mapmaking`: `ObservationData.read`, `model_fields`, `noise_fit_input`, `fit_noise`, `observation_tile`, `residual_components` and `observation_statistics`; `MapMakingRun.tile_unknowns` gives what a run solved for, as the tile of an observation reads it (#TBD)
+- `LowRankNoiseModel.summary`: the modes and powers of a low-rank noise model in each frequency bin (#TBD)
+- `furax.mapmaking.templates.t2p_field`: the polarization field over the focal plane of shared T2P amplitudes (#TBD)
 
 ### Changed
 

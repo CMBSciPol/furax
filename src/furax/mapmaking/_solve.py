@@ -270,6 +270,11 @@ def _solve(
     )
     jax.effects_barrier()  # the last checkpoint is written
     stats = _solver_stats(result, options, previous_steps)
+    if not np.isfinite(stats['residuals'][-1]):
+        raise FloatingPointError(
+            f'The {name} solve gave a non-finite residual at step {stats["num_steps"]}'
+            f' (norm of the right-hand side: {b_norm:.6e})'
+        )
     # Residual history is incomplete for a resumed solve
     _log_solve(name, stats, b_norm)
     if checkpoint is not None and config.checkpoint_every:

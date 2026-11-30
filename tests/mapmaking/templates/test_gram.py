@@ -562,6 +562,31 @@ def test_unseen_amplitudes_come_back_unchanged():
     assert_allclose(inverse(x)['wafer'][1], x['wafer'][1])
 
 
+def test_factor_inverts_a_field_seen_by_too_few_detectors_on_its_range():
+    # one detector sees a field of 4 modes on its Q and U streams: a Gram of rank 2, not zero
+    dets = np.array([0])
+    tod_format = _tod_format(dets)
+    stream = jr.normal(jr.key(40), (1, 1, N_SAMPS))
+    field = Template(
+        TensorBasis(stream, batch_shape=(1,)),
+        tod_format,
+        streams='qu',
+        per=(),
+        coupling=jr.normal(jr.key(41), (2, 1, 4)),
+    )
+    op = TemplateOperator({'field': field})
+    gram = template_gram(op, _weight(op, jr.key(42), dets))
+    inverse, _ = factor(gram)
+
+    dense = _dense(gram, op)
+    assert np.linalg.matrix_rank(dense) == 2
+    x = tree.normal_like(op.in_structure, jr.key(43))
+    flat, unravel = ravel_pytree(x)
+    y = ravel_pytree(inverse(unravel(jnp.asarray(dense) @ flat)))[0]
+    assert jnp.all(jnp.isfinite(y))
+    assert_allclose(dense @ y, dense @ flat, rtol=1e-7, atol=1e-8)
+
+
 def test_units_split_the_streams():
     # every template here has its own amplitudes on each stream
     templates = _local(jr.key(10)) | {'common': _global(jr.key(11))['common']}

@@ -22,7 +22,6 @@ from jaxtyping import Bool, Complex, DTypeLike, Float, Int
 
 from furax.math import bspline
 from furax.math.legendre import legvander
-from furax.math.zernike import zernike_vander
 from furax.obs import TODFormat
 from furax.obs.coords import quat_to_xieta
 
@@ -33,6 +32,7 @@ from ..config import (
     BinnedAzimuthHWPSynchronousConfig,
     BinsConfig,
     CommonModeConfig,
+    FieldConfig,
     HWPSynchronousConfig,
     PolynomialOrders,
     SplineDriftConfig,
@@ -43,6 +43,7 @@ from ..config import (
 )
 from ._operator import Template
 from .bases import Basis, DecimatedBasis, KroneckerBasis, SplineBasis, TensorBasis, WindowedBasis
+from .field import field_functions, polarization_field_couplings
 
 __all__ = [
     'build_templates',
@@ -56,10 +57,6 @@ __all__ = [
     't2p_templates',
     'common_mode_templates',
     'wafer_groups',
-    'zernike_couplings',
-    'winding_couplings',
-    'polynomial_couplings',
-    'polarization_field_couplings',
 ]
 
 
@@ -116,7 +113,11 @@ def build_templates(
                 build(section, data, tod_format)
             )
     if config.t2p is not None:
-        explicit.update(t2p_templates(config.t2p, data, tod_format, temperature=temperature))
+        explicit.update(
+            t2p_templates(
+                config.t2p, data, tod_format, temperature=temperature, det_groups=det_groups
+            )
+        )
     if config.common_mode is not None:
         explicit.update(
             common_mode_templates(config.common_mode, data, tod_format, det_groups=det_groups)
@@ -148,8 +149,10 @@ def required_reader_fields(config: TemplatesConfig) -> set[str]:
         fields |= {ReaderField.TIMESTAMPS, ReaderField.HWP_ANGLES}
     if config.t2p is not None:
         fields |= {ReaderField.SAMPLE_DATA, ReaderField.TIMESTAMPS}
-        if config.t2p.zernike_order is not None or config.t2p.quadrupole_order is not None:
+        if config.t2p.field is not None:
             fields |= {ReaderField.Q_BORE_DET}
+        if config.t2p.hwpss_4f:
+            fields |= {ReaderField.HWPSS_4F, ReaderField.WAFER_SLOTS}
     if any(
         section is not None and section.per_wafer
         for section in (config.azimuth_synchronous, config.common_mode)
@@ -343,15 +346,17 @@ def t2p_templates(
     tod_format: TODFormat,
     *,
     temperature: Float[Array, 'det samp'] | None = None,
+    det_groups: Bool[Array, 'det group'] | None = None,
 ) -> dict[str, Template]:
     """The temperature-to-polarization leakage on the Q and U streams of the TOD, none without.
 
     Each detector's leakage is its own temperature stream, `temperature`, by default the I stream
     of the sample data. Q and U each fit their own amplitudes per detector, or, with
-    `config.zernike_order` or `config.quadrupole_order`, a few amplitudes shared by the detectors:
-    the leakage follows a polarization field over the focal plane, from the detector quaternions
-    in `data`. With `config.quadratic`, the square of the temperature stream leaks too, with
-    amplitudes of its own.
+    `config.field`, a few amplitudes shared by the detectors: the leakage follows a polarization
+    field over the focal plane, from the detector quaternions in `data`. With `config.hwpss_4f`,
+    each group of `det_groups`, such as a wafer, adds a leakage coupled by the 4f HWP-synchronous
+    signal of its detectors, in the template `t2p_hwpss`. With `config.quadratic`, the square of
+    the temperature stream leaks too, with amplitudes of its own.
     """
     streams = _qu_streams(tod_format)
     if not streams:
@@ -366,81 +371,23 @@ def t2p_templates(
         decimation_factor=config.decimation_factor,
         quadratic=config.quadratic,
     )
-    if config.zernike_order is None and config.quadrupole_order is None:
+    if config.field is None:
         return {'t2p': Template(basis, tod_format, streams=streams)}
-    xi, eta, gamma = _focal_plane_angles(data)
-    joint = config.joint_qu
-    coupling = polarization_field_couplings(
-        t2p_field_functions(config, xi, eta), gamma, streams=streams if joint else None
-    ).astype(tod_format.dtype)
-    # one common field for the detectors; its own for each stream unless Q and U share one
-    template = Template(
-        basis,
-        tod_format,
-        streams=streams,
-        per=() if joint else ('stream',),
-        coupling=coupling if joint else coupling[None],
-    )
-    return {'t2p': template}
-
-
-def t2p_field(
-    config: T2PConfig,
-    xi: Float[Array, ' *point'],
-    eta: Float[Array, ' *point'],
-    amplitudes: Float[Array, '*batch mode'],
-) -> Complex[Array, '...']:
-    r"""The polarization field over the focal plane of T2P amplitudes shared by the detectors.
-
-    The leakage of the detector at $(\xi, \eta)$ of polarization angle $\gamma$ is
-    $\mathrm{Re}(e^{2i\gamma} P)$ on Q and, with `config.joint_qu`, $\mathrm{Im}(e^{2i\gamma} P)$
-    on U. The modes of the amplitudes, last, are pairs $(a_k, b_k)$ over the functions $F_k$ of
-    [`t2p_field_functions`][furax.mapmaking.templates.t2p_field_functions], in their order. With
-    `config.joint_qu`, Q and U share them and $P = \sum_k (a_k + i b_k) F_k$; otherwise each
-    stream has its own, and its field is $P = \sum_k (a_k - i b_k) F_k$.
-
-    Args:
-        config: The T2P options, with `quadrupole_order` or `zernike_order`.
-        xi: The first focal-plane coordinate of the points, in radians.
-        eta: The second focal-plane coordinate of the points, in radians.
-        amplitudes: The amplitudes, such as those a run solved for, the modes last.
-
-    Returns:
-        The field, `(*batch, *point)`.
-    """
-    functions = t2p_field_functions(config, xi, eta)  # (*point, field)
-    pairs = amplitudes.reshape(*amplitudes.shape[:-1], -1, 2)
-    sign = 1 if config.joint_qu else -1
-    c = jax.lax.complex(pairs[..., 0], sign * pairs[..., 1])  # (..., field)
-    return jnp.tensordot(c, functions, axes=((-1,), (-1,)))
-
-
-def t2p_field_functions(
-    config: T2PConfig, xi: Float[Array, ' *point'], eta: Float[Array, ' *point']
-) -> Complex[Array, '*point field']:
-    r"""The functions $F_k$ of the focal plane that the T2P polarization field combines.
-
-    With `config.quadrupole_order`, they are those of
-    [`winding_fields`][furax.mapmaking.templates.winding_fields]; with
-    `config.zernike_order`, the Zernike polynomials of
-    [`zernike_vander`][furax.math.zernike.zernike_vander].
-
-    Raises:
-        ValueError: If `config` sets neither `quadrupole_order` nor `zernike_order`.
-    """
-    radius = config.zernike_radius
-    if config.quadrupole_order is not None:
-        return winding_fields(
-            xi,
-            eta,
-            config.quadrupole_order,
-            radius,
-            decentred=config.decentred,
-            uniform=config.decentred,
+    joint_qu = config.field.joint_qu
+    templates = {
+        't2p': _polarization_template(
+            _field_weights(config.field, data), basis, tod_format, joint_qu
         )
-    if config.zernike_order is not None:
-        return zernike_vander(xi / radius, eta / radius, config.zernike_order)
-    raise ValueError('the T2P leakage has no field: set quadrupole_order or zernike_order')
+    }
+    if config.hwpss_4f:
+        hwpss = data[ReaderField.HWPSS_4F]
+        # in the frame of the demodulated streams already: no rotation by the detector angle
+        h = jax.lax.complex(hwpss[:, 0], hwpss[:, 1])[:, None]
+        det_groups = _wafer_groups_of(True, det_groups)
+        templates['t2p_hwpss'] = _polarization_template(
+            h, basis, tod_format, joint_qu, det_groups=det_groups
+        )
+    return templates
 
 
 def common_mode_templates(
@@ -452,47 +399,54 @@ def common_mode_templates(
 ) -> dict[str, Template]:
     """The polarization common to the detectors on the Q and U streams of the TOD, none without.
 
-    The detectors see one polarization pattern over the focal plane, `winding_couplings` from the
+    The detectors see the polarization field `config.field` over the focal plane, from the
     detector quaternions in `data`, with a time dependence they share: a cubic B-spline of time
-    over the whole observation for each mode of the pattern. With `config.per_wafer`, each group
-    of `det_groups`, such as a wafer, has its own amplitudes of the pattern.
+    over the whole observation for each mode of the field. With `config.per_wafer`, each group
+    of `det_groups`, such as a wafer, has its own amplitudes of the field.
     """
     det_groups = _wafer_groups_of(config.per_wafer, det_groups)
-    streams = _qu_streams(tod_format)
-    if not streams:
+    if not _qu_streams(tod_format):
         return {}
     basis = _spline_drift_basis(data, config.samples_per_knot, tod_format.dtype)
+    weights = _field_weights(config.field, data)
+    template = _polarization_template(
+        weights, basis, tod_format, config.field.joint_qu, det_groups=det_groups
+    )
+    return {'common_mode': template}
+
+
+def _field_weights(config: FieldConfig, data: Mapping[str, Any]) -> Complex[Array, 'det field']:
+    r"""The weights $e^{2i\gamma_d} F_k(\zeta_d)$ of a field at the detectors of `data`."""
     xi, eta, gamma = _focal_plane_angles(data)
-    if config.polynomial_order is None:
-        coupling = winding_couplings(
-            xi,
-            eta,
-            gamma,
-            config.quadrupole_order,
-            config.radius,
-            decentred=config.decentred,
-            uniform=config.uniform,
-            streams=streams,
-        )
-    else:
-        coupling = polynomial_couplings(
-            xi,
-            eta,
-            gamma,
-            config.polynomial_order,
-            config.radius,
-            uniform=config.uniform,
-            streams=streams,
-        )
-    template = Template(
+    return field_functions(config, xi, eta) * jnp.exp(2j * gamma)[:, None]
+
+
+def _polarization_template(
+    weights: Complex[Array, 'det field'],
+    basis: Basis,
+    tod_format: TODFormat,
+    joint_qu: bool,
+    *,
+    det_groups: Bool[Array, 'det group'] | None = None,
+) -> Template:
+    r"""The template of complex amplitudes $c_k$ seen as $Q + iU = \sum_k c_k w_k$, through `basis`.
+
+    The detectors share them, or each group of `det_groups` has its own; Q and U share them if
+    `joint_qu`, or each fit their own.
+    """
+    streams = _qu_streams(tod_format)
+    per_stream = () if joint_qu else ('stream',)
+    # Q and U see the real and imaginary parts even when each fits its own amplitudes, so the
+    # amplitudes of either stream are the complex amplitudes themselves
+    coupling = polarization_field_couplings(weights, streams)
+    return Template(
         basis,
         tod_format,
         streams=streams,
-        per=() if det_groups is None else ('det',),
+        per=per_stream if det_groups is None else (*per_stream, 'det'),
         coupling=coupling.astype(tod_format.dtype),
         det_groups=det_groups,
     )
-    return {'common_mode': template}
 
 
 def wafer_groups(slots: Int[Array, 'det 1'], n_slots: int) -> Bool[Array, 'det group']:
@@ -514,209 +468,6 @@ def _wafer_groups_of(
     if per_wafer and det_groups is None:
         raise ValueError('a per-wafer template needs the groups of the detectors')
     return det_groups if per_wafer else None
-
-
-def zernike_couplings(
-    xi: Float[Array, ' det'],
-    eta: Float[Array, ' det'],
-    gamma: Float[Array, ' det'],
-    order: int,
-    radius: float,
-    *,
-    streams: str | None = None,
-) -> Float[Array, '*stream det mode']:
-    r"""Couplings of a leakage that follows a polarization field over the focal plane.
-
-    The field $P = \sum_k c_k Z_k(\xi / R, \eta / R)$, with complex $c_k$ over the Zernike
-    polynomials up to radial order `order`, reaches detector $i$, of polarization angle $\gamma_i$,
-    as the leakage coefficient $e^{2i\gamma_i} P(\xi_i, \eta_i)$. On Q or U alone, that is a real
-    combination of $\cos 2\gamma_i Z_k$ and $\sin 2\gamma_i Z_k$: the couplings, `(det, mode)`
-    with the modes ordered by Zernike polynomial in the standard (ANSI) order, each with its
-    $(\cos, \sin)$ pair.
-
-    With `streams`, such as `'qu'`, the couplings are those of Q and U together, `(stream, det,
-    mode)`: the modes are then $(\mathrm{Re}\, c_k, \mathrm{Im}\, c_k)$, common to the streams,
-    seen as $\mathrm{Re}(c_k e^{2i\gamma})$ on Q and $\mathrm{Im}(c_k e^{2i\gamma})$ on U.
-
-    Args:
-        xi: The detectors' first focal-plane coordinate, in radians.
-        eta: The detectors' second focal-plane coordinate, in radians.
-        gamma: The detectors' polarization angle, in radians.
-        order: The highest radial order of the field.
-        radius: The focal-plane radius $R$, in radians.
-        streams: The streams `'q'` and `'u'` to couple together; `None` for the couplings of one
-            stream.
-
-    Raises:
-        ValueError: If `streams` names a stream other than `'q'` and `'u'`.
-    """
-    x, y = xi / radius, eta / radius
-    return polarization_field_couplings(zernike_vander(x, y, order), gamma, streams=streams)
-
-
-def winding_couplings(
-    xi: Float[Array, ' det'],
-    eta: Float[Array, ' det'],
-    gamma: Float[Array, ' det'],
-    radial_order: int,
-    radius: float,
-    *,
-    decentred: bool = True,
-    uniform: bool = True,
-    streams: str | None = None,
-) -> Float[Array, '*stream det mode']:
-    r"""Couplings of a leakage that follows a quadrupolar polarization field over the focal plane.
-
-    With $\zeta = (-\eta - i\xi) / R$ the complex position of a detector, the field of optics
-    symmetric about their axis is $P = \zeta^2 g(|\zeta|^2)$: exactly two turns of the
-    polarization around the axis. Its modes are the monomials $\zeta^{j+2}\bar\zeta^{j}$, for $j$
-    below `radial_order`. If `decentred`, the first-order terms of an axis shifted from the origin
-    are added: $\zeta^{j+1}\bar\zeta^{j}$ and, from $j = 1$, $\zeta^{j+2}\bar\zeta^{j-1}$.
-    If `uniform`, so is the constant. The modes are ordered by degree and then by number of turns,
-    each with the couplings of [`polarization_field_couplings`][].
-
-    Args:
-        xi: The detectors' first focal-plane coordinate, in radians.
-        eta: The detectors' second focal-plane coordinate, in radians.
-        gamma: The detectors' polarization angle, in radians.
-        radial_order: The number of terms of the axisymmetric field, at least 1.
-        radius: The focal-plane radius $R$, in radians.
-        decentred: Whether to include the terms of a shifted axis.
-        uniform: Whether to include the constant mode.
-        streams: The streams `'q'` and `'u'` to couple together; `None` for the couplings of one
-            stream.
-
-    Raises:
-        ValueError: If `radial_order` is below 1, or `streams` names a stream other than `'q'` and
-            `'u'`.
-    """
-    fields = winding_fields(xi, eta, radial_order, radius, decentred=decentred, uniform=uniform)
-    return polarization_field_couplings(fields, gamma, streams=streams)
-
-
-def winding_fields(
-    xi: Float[Array, ' *point'],
-    eta: Float[Array, ' *point'],
-    radial_order: int,
-    radius: float,
-    *,
-    decentred: bool = True,
-    uniform: bool = True,
-) -> Complex[Array, '*point field']:
-    r"""The monomials $\zeta^p \bar\zeta^q$ of [`winding_couplings`][], at focal-plane points.
-
-    They are in the order of [`winding_exponents`][], with $\zeta = (-\eta - i\xi) / R$.
-
-    Raises:
-        ValueError: If `radial_order` is below 1.
-    """
-    if radial_order < 1:
-        raise ValueError(f"'radial_order' must be >= 1, got {radial_order}")
-    zeta = (-eta - 1j * xi) / radius
-    exponents = winding_exponents(radial_order, decentred, uniform)
-    return jnp.stack([zeta**p * jnp.conj(zeta) ** q for p, q in exponents], axis=-1)
-
-
-def polynomial_couplings(
-    xi: Float[Array, ' det'],
-    eta: Float[Array, ' det'],
-    gamma: Float[Array, ' det'],
-    order: int,
-    radius: float,
-    *,
-    uniform: bool = False,
-    streams: str | None = None,
-) -> Float[Array, '*stream det mode']:
-    r"""Couplings of a leakage that follows a polynomial polarization field over the focal plane.
-
-    With $\zeta = (-\eta - i\xi) / R$ the complex position of a detector, the field is
-    $P = \sum_{p, q} c_{pq} \zeta^p \bar\zeta^q$ over the monomials of degree $1 \le p + q \le$
-    `order`, and the constant if `uniform`: any smooth field, of which `winding_couplings` holds
-    only the quadrupolar ones. The modes are ordered by degree and then by number of turns
-    $p - q$, each with the couplings of [`polarization_field_couplings`][].
-
-    Args:
-        xi: The detectors' first focal-plane coordinate, in radians.
-        eta: The detectors' second focal-plane coordinate, in radians.
-        gamma: The detectors' polarization angle, in radians.
-        order: The highest degree of the monomials, at least 1.
-        radius: The focal-plane radius $R$, in radians.
-        uniform: Whether to include the constant mode.
-        streams: The streams `'q'` and `'u'` to couple together; `None` for the couplings of one
-            stream.
-
-    Raises:
-        ValueError: If `order` is below 1, or `streams` names a stream other than `'q'` and `'u'`.
-    """
-    if order < 1:
-        raise ValueError(f"'order' must be >= 1, got {order}")
-    zeta = (-eta - 1j * xi) / radius
-    # by degree n, then by turns p - q = 2p - n
-    exponents = [(p, n - p) for n in range(0 if uniform else 1, order + 1) for p in range(n + 1)]
-    fields = jnp.stack([zeta**p * jnp.conj(zeta) ** q for p, q in exponents], axis=-1)
-    return polarization_field_couplings(fields, gamma, streams=streams)
-
-
-def polarization_field_couplings(
-    fields: Complex[Array, 'det field'],
-    gamma: Float[Array, ' det'],
-    *,
-    streams: str | None = None,
-) -> Float[Array, '*stream det mode']:
-    r"""Couplings of a leakage that follows a polarization field over the focal plane.
-
-    The field $P = \sum_k c_k F_k$, with complex $c_k$ over the functions $F_k$ whose values at the
-    detectors are `fields`, reaches detector $i$, of polarization angle $\gamma_i$, as the leakage
-    coefficient $e^{2i\gamma_i} P_i$. With $w_{ik} = F_k(i) e^{2i\gamma_i}$, a stream alone sees
-    $a_k \mathrm{Re}\, w_{ik} + b_k \mathrm{Im}\, w_{ik}$, a real combination: the couplings,
-    `(det, mode)` with the modes $(a_k, b_k)$ of each function in turn.
-
-    With `streams`, such as `'qu'`, the couplings are those of Q and U together, `(stream, det,
-    mode)`: the modes are then $(\mathrm{Re}\, c_k, \mathrm{Im}\, c_k)$, common to the streams,
-    seen as $\mathrm{Re}(c_k w_{ik})$ on Q and $\mathrm{Im}(c_k w_{ik})$ on U.
-
-    Args:
-        fields: The values of the functions at the detectors, `(det, field)`.
-        gamma: The detectors' polarization angle, in radians.
-        streams: The streams `'q'` and `'u'` to couple together; `None` for the couplings of one
-            stream.
-
-    Raises:
-        ValueError: If `streams` names a stream other than `'q'` and `'u'`.
-    """
-    if streams is not None and not set(streams) <= set('qu'):
-        raise ValueError(f"'streams' must name Q and U streams only, got {streams!r}")
-    w = fields * jnp.exp(2j * gamma)[:, None]  # (det, field)
-    if streams is None:
-        couplings = jnp.stack([w.real, w.imag], axis=-1)  # (det, field, 2)
-    else:
-        # Q sees (Re, -Im) of the complex amplitude, U sees (Im, Re)
-        couplings = jnp.stack(
-            [
-                jnp.stack([w.real, -w.imag] if s == 'q' else [w.imag, w.real], axis=-1)
-                for s in streams
-            ]
-        )  # (stream, det, field, 2)
-    return couplings.reshape(*couplings.shape[:-2], -1)
-
-
-def winding_exponents(radial_order: int, decentred: bool, uniform: bool) -> list[tuple[int, int]]:
-    r"""The powers `(p, q)` of the monomials $\zeta^p \bar\zeta^q$ of `winding_couplings`, in order.
-
-    They are ordered by degree $p + q$, then by number of turns $p - q$: for `radial_order` 1,
-    decentred and uniform, $1, \zeta, \zeta^2$.
-
-    Examples:
-        >>> winding_exponents(1, decentred=True, uniform=True)
-        [(0, 0), (1, 0), (2, 0)]
-    """
-    exponents = [(j + 2, j) for j in range(radial_order)]
-    if decentred:
-        exponents += [(j + 1, j) for j in range(radial_order)]
-        exponents += [(j + 2, j - 1) for j in range(1, radial_order)]
-    if uniform:
-        exponents.append((0, 0))
-    return sorted(exponents, key=lambda pq: (sum(pq), pq[0] - pq[1]))
 
 
 def _on_every_stream(basis: Basis, tod_format: TODFormat) -> Template:

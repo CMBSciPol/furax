@@ -21,6 +21,7 @@ from furax.mapmaking._tile import TEMPLATES
 from furax.mapmaking.config import (
     AzimuthSynchronousConfig,
     CommonModeConfig,
+    FieldConfig,
     GapsConfig,
     GapTreatment,
     HWPSynchronousConfig,
@@ -239,7 +240,7 @@ def test_t2p_field_gives_the_same_system_in_detector_batches(joint_qu, drift):
     # solve for them together: batching changes the memory layout, not the model. With a
     # drift, the unknowns hold both kinds of amplitudes.
     templates = TemplatesConfig(
-        t2p=T2PConfig(zernike_order=1, joint_qu=joint_qu),
+        t2p=T2PConfig(field=FieldConfig(kind='zernike', order=1, uniform=True, joint_qu=joint_qu)),
         spline_drift=SplineDriftConfig(samples_per_knot={'qu': 256}) if drift else None,
     )
     cfg = replace(_config(None), templates=templates, sotodlib=SotodlibConfig(demodulated=True))
@@ -252,7 +253,9 @@ def test_observations_of_different_widths_give_the_same_system_in_tiles():
     # last of each padded, where whole they are one tile each, the narrow one padded to 7
     # detectors. The amplitudes of the leakage field, shared by an observation's detectors, sum
     # over its tiles.
-    templates = TemplatesConfig(t2p=T2PConfig(zernike_order=1))
+    templates = TemplatesConfig(
+        t2p=T2PConfig(field=FieldConfig(kind='zernike', order=1, uniform=True))
+    )
     sotodlib = SotodlibConfig(demodulated=True)
     cfg = replace(_config(None), templates=templates, sotodlib=sotodlib, max_buckets=1)
 
@@ -278,7 +281,9 @@ _COMMON_MODE_WITH_DRIFT = TemplatesConfig(
 )
 
 
-_T2P_QUADRUPOLE = TemplatesConfig(t2p=T2PConfig(quadrupole_order=1))
+_T2P_QUADRUPOLE = TemplatesConfig(
+    t2p=T2PConfig(field=FieldConfig(kind='quadrupole', order=1, uniform=True))
+)
 _PER_WAFER = TemplatesConfig(
     azimuth_synchronous=AzimuthSynchronousConfig(
         n_knots={'qu': 6}, split_scans=True, per_wafer=True, explicit=True

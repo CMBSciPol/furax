@@ -53,10 +53,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NoiseModel.decoupled`: the model without its correlations across channels, a `BinnedNoiseModel` for the low-rank model (#TBD)
 - Building blocks of the mapmaker on one observation, in `furax.mapmaking`: `ObservationData.read`, `model_fields`, `noise_fit_input`, `fit_noise`, `observation_tile`, `residual_components` and `observation_statistics`; `MapMakingRun.tile_unknowns` gives what a run solved for, as the tile of an observation reads it (#TBD)
 - `LowRankNoiseModel.summary`: the modes and powers of a low-rank noise model in each frequency bin (#TBD)
-- `furax.mapmaking.templates.t2p_field`: the polarization field over the focal plane of shared T2P amplitudes (#TBD)
+- `furax.mapmaking.templates.field`: polarization fields over the focal plane; `polarization_field` gives the field of fitted amplitudes (#TBD)
+- `T2PConfig.hwpss_4f`: a T2P leakage of each wafer that follows the 4f HWP-synchronous signal of its detectors, from the sotodlib preprocessing record `SotodlibConfig.hwpss_stats` (`ReaderField.HWPSS_4F`) (#TBD)
 
 ### Changed
 
+- **Breaking:** the focal-plane field of `T2PConfig` and `CommonModeConfig` is a nested `FieldConfig`, `field`, shared by both; Q and U leakage amplitudes fitted separately (`joint_qu: false`) are now those of the field itself (#TBD)
+  - `zernike_order: n` → `field: {kind: zernike, order: n, uniform: true}`
+  - `quadrupole_order: n` → `field: {kind: quadrupole, order: n, uniform: true}` (the uniform term is no longer tied to `shifted_axis`)
+  - `polynomial_order: n` → `field: {kind: polynomial, order: n, uniform: false}`
+  - `decentred` → `field.shifted_axis`
+  - `uniform`, `joint_qu`, `zernike_radius`/`radius` → `field.uniform`, `field.joint_qu`, `field.radius`
+  - `t2p_field_functions` → `field_functions`, of a `FieldConfig`
+  - `winding_couplings`, `polynomial_couplings`, `zernike_couplings` and `winding_fields` are removed: `polarization_field_couplings` of `field_functions` gives the same couplings
+  - `polarization_field_couplings` moves to `furax.mapmaking.templates.field` and takes the complex weights wₖ = e²ⁱᵞ Fₖ and the streams; `winding_exponents` is removed
 - Furax excludes `jax` 0.12.0 to 0.12.1, whose XLA:CPU runs the batch loops of `PointingOperator` on a single thread (#517)
 - `LocalStokesLandscape` maps global pixels to its own in constant time, and is a pytree (#518)
 - **Breaking:** `MultiObservationMapMaker` takes only the configuration: `run` and `make_maps` take the observations, and `prepare` returns their `MapMakingRun`, so one mapmaker maps successive datasets (#491)

@@ -5,7 +5,7 @@ import logging
 import threading
 from collections.abc import Collection
 from pathlib import Path
-from typing import Any, Literal, Self, overload
+from typing import Any, ClassVar, Literal, Self, overload
 
 import jax.numpy as jnp
 import numpy as np
@@ -115,6 +115,13 @@ def _enable_preproc_context_cache() -> None:
 class SOTODLibObservation(AbstractGroundObservation[AxisManager]):
     """Class for interfacing with sotodlib's AxisManager."""
 
+    AVAILABLE_READER_FIELDS: ClassVar[frozenset[str]] = (
+        AbstractGroundObservation.AVAILABLE_READER_FIELDS | {ReaderField.HWPSS_4F}
+    )
+    OPTIONAL_READER_FIELDS: ClassVar[frozenset[str]] = (
+        AbstractGroundObservation.OPTIONAL_READER_FIELDS | {ReaderField.HWPSS_4F}
+    )
+
     def __init__(
         self,
         data: AxisManager,
@@ -190,6 +197,8 @@ class SOTODLibObservation(AbstractGroundObservation[AxisManager]):
             fields.add('focal_plane')
         if ReaderField.WAFER_SLOTS in requested:
             fields.add('det_info')
+        if ReaderField.HWPSS_4F in requested:
+            fields.add(f'preprocess.{sotodlib_config.hwpss_stats}.coeffs')
         if ReaderField.NOISE_MODEL_FITS in requested:
             if sotodlib_config.noise_source == 'mapmaking':
                 fields.add('preprocess.noiseQ_mapmaking')
@@ -617,6 +626,24 @@ class SOTODLibObservation(AbstractGroundObservation[AxisManager]):
         """Returns the index of the wafer slot of each detector, N for slot `'wsN'`."""
         slots = self.data.det_info.wafer_slot
         return np.array([int(slot.removeprefix('ws')) for slot in slots], dtype=np.int32)
+
+    def get_hwpss_4f(self) -> Float[np.ndarray, 'det 2']:
+        r"""Returns the 4f HWP-synchronous coefficients of each detector, `(cos, sin)`.
+
+        They are read from the preprocessing record `SotodlibConfig.hwpss_stats`. sotodlib
+        demodulates with $e^{4i\chi}$, so the cosine coefficient is in the convention of
+        the demodulated Q stream and the sine coefficient in that of U.
+
+        Raises:
+            ValueError: If the record has no fit of the 4f mode.
+        """
+        name = self._sotodlib_config.hwpss_stats
+        stats = self.data.preprocess[name]
+        modes = list(stats.modes.vals)
+        if 'C4' not in modes or 'S4' not in modes:
+            raise ValueError(f'the HWPSS record {name!r} has no 4f mode, only {modes}')
+        coeffs = np.asarray(stats.coeffs)
+        return np.stack([coeffs[:, modes.index('C4')], coeffs[:, modes.index('S4')]], axis=-1)
 
 
 class LazySOTODLibObservation(FileBackedLazyObservation[AxisManager]):

@@ -56,6 +56,7 @@ class ReaderField(StrEnum):
     RIGHT_SCAN_MASK = 'right_scan_mask'
     SCANNING_INTERVALS = 'scanning_intervals'
     WAFER_SLOTS = 'wafer_slots'
+    HWPSS_4F = 'hwpss_4f'
 
     @property
     def per_detector(self) -> bool:
@@ -70,6 +71,7 @@ class ReaderField(StrEnum):
             ReaderField.Q_BORE_DET,
             ReaderField.NOISE_MODEL_FITS,
             ReaderField.WAFER_SLOTS,
+            ReaderField.HWPSS_4F,
         }
 
 
@@ -333,6 +335,17 @@ class AbstractObservation[T](ABC):
     def get_wafer_slots(self) -> Int[np.ndarray, ' det']:
         """Returns the index of the wafer slot of each detector; all in slot 0 by default."""
         return np.zeros(self.n_detectors, dtype=np.int32)
+
+    def get_hwpss_4f(self) -> Float[np.ndarray, 'det 2']:
+        """Returns the 4f HWP-synchronous coefficients of each detector, `(cos, sin)`.
+
+        They are those of the signal at four times the HWP angle, in the convention of the
+        demodulated Q and U streams.
+
+        Raises:
+            NotImplementedError: If the observation does not provide them.
+        """
+        raise NotImplementedError(f'{type(self).__name__} does not provide the 4f HWPSS')
 
 
 class AbstractSatelliteObservation[T](AbstractObservation[T]):

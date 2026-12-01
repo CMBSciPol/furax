@@ -108,6 +108,8 @@ class ObservationReader[T](AbstractReader):
     - `left_scan_mask`, `right_scan_mask`: per-sample masks splitting left/right-going scans.
     - `scanning_intervals`: per-scan [start, end) sample-index pairs (ground observations).
     - `wafer_slots`: the wafer slot of each detector, `(det, 1)`.
+    - `hwpss_4f`: the cosine and sine coefficients of each detector's HWP-synchronous signal at
+      four times the HWP angle, `(det, 2)`.
 
     Attributes:
         stokes: Stokes components of the demodulated TOD; `None` for detector timestreams.
@@ -371,6 +373,7 @@ class ObservationReader[T](AbstractReader):
             ReaderField.RIGHT_SCAN_MASK: jax.ShapeDtypeStruct((n_samples,), jnp.bool),
             ReaderField.SCANNING_INTERVALS: jax.ShapeDtypeStruct((n_intervals, 2), jnp.int32),
             ReaderField.WAFER_SLOTS: jax.ShapeDtypeStruct((n_detectors, 1), jnp.int32),
+            ReaderField.HWPSS_4F: jax.ShapeDtypeStruct((n_detectors, 2), dtype),
         }
         if fields is None:
             return structures
@@ -447,6 +450,7 @@ class ObservationReader[T](AbstractReader):
             ReaderField.WAFER_SLOTS: lambda obs: np.asarray(obs.get_wafer_slots(), dtype=np.int32)[
                 :, None
             ],
+            ReaderField.HWPSS_4F: lambda obs: cast(obs.get_hwpss_4f()),
         }
 
     def _failure_filler(self) -> dict[str, Any]:

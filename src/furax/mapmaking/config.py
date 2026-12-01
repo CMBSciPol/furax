@@ -45,6 +45,7 @@ __all__ = [
     'AzimuthHWPSynchronousConfig',
     'BinnedAzimuthHWPSynchronousConfig',
     'SplineHWPSynchronousConfig',
+    'FieldConfig',
     'T2PConfig',
     'GroundConfig',
     'SotodlibConfig',
@@ -863,6 +864,61 @@ class SplineHWPSynchronousConfig:
 
 
 @dataclass
+class FieldConfig:
+    r"""A polarization field over the focal plane, whose amplitudes the detectors share.
+
+    The field $P(\zeta) = \sum_k c_k F_k(\zeta)$ of the complex position $\zeta$ of a detector is
+    defined in [`furax.mapmaking.templates.field`][]. Its functions $F_k$ depend on `kind`:
+
+    - `'quadrupole'`: the field of optics symmetric about their axis, which polarize
+      unpolarized light along the plane of incidence, increasingly with the field angle. The
+      polarization makes exactly two turns around the axis, $P = \zeta^2 g(|\zeta|^2)$, with
+      `order` terms of the polynomial $g$ in $|\zeta|^2$. An axis shifted from the centre of the
+      focal plane adds, to first order in the shift, terms that make one and three turns around
+      the axis: `shifted_axis` includes them, the first of which is linear in $\zeta$.
+    - `'polynomial'`: every monomial $\zeta^p \bar\zeta^q$ of degree $1 \le p + q \le$ `order`,
+      any smooth field.
+    - `'zernike'`: the Zernike polynomials up to radial order `order`, of $(\xi / R, \eta / R)$.
+
+    `uniform` adds a polarization uniform across the focal plane, as from a tilted element.
+    """
+
+    kind: Literal['quadrupole', 'polynomial', 'zernike']
+    """The functions of the field."""
+
+    order: int
+    """The number of terms of the quadrupolar field, or the highest degree of the polynomials
+    otherwise."""
+
+    uniform: bool
+    """Whether the field includes the polarization uniform across the focal plane."""
+
+    radius: float = 0.31
+    """Focal-plane radius $R$ in radians, scaling the detector coordinates of the field.
+
+    The default covers the Simons Observatory SATs, whose detectors lie within 17.5 degrees of the
+    boresight.
+    """
+
+    shifted_axis: bool = True
+    """Whether the quadrupolar field includes the terms of an axis shifted from the centre of the
+    focal plane. Only with `kind='quadrupole'`; the other kinds hold every term of their degree."""
+
+    joint_qu: bool = True
+    r"""Whether Q and U share one field, $\mathrm{Re}$ on Q and $\mathrm{Im}$ on U, or each fit
+    their own."""
+
+    def __post_init__(self) -> None:
+        least = 0 if self.kind == 'zernike' else 1
+        if self.order < least:
+            raise ValueError(f"'order' of a {self.kind} field must be >= {least}, got {self.order}")
+        if self.kind == 'zernike' and self.order == 0 and not self.uniform:
+            raise ValueError("a zernike field of 'order' 0 needs 'uniform'")
+        if self.radius <= 0:
+            raise ValueError(f"'radius' must be positive, got {self.radius}")
+
+
+@dataclass
 class T2PConfig:
     r"""Temperature-to-polarization leakage template (demodulated data only).
 
@@ -870,25 +926,16 @@ class T2PConfig:
     fraction is a free coefficient per detector and stream. Its amplitudes are always solved for
     with the map, never marginalized.
 
-    With `zernike_order`, the coefficients instead follow the instrumental polarization of the
-    optics, a polarization field over the focal plane shared by every detector. Off-axis rays
-    cross the half-wave plate and the elements in front of it at an angle, which polarizes
-    unpolarized light along the plane of incidence, increasingly with the field angle; a tilted or
-    decentred element adds a polarization uniform across the field. Written in the focal-plane
-    frame as $P(\xi, \eta) = \sum_k c_k Z_k(\xi / R, \eta / R)$ with complex $c_k$ and the Zernike
-    polynomials $Z_k$ up to radial order `zernike_order`, it reaches detector $i$, of
-    polarization angle $\gamma_i$, as the coefficient $e^{2i\gamma_i} P(\xi_i, \eta_i)$: its real
-    part on Q and its imaginary part on U. A few amplitudes per observation replace a coefficient
-    per detector.
+    With `field`, the coefficients instead follow the instrumental polarization of the optics,
+    a polarization field over the focal plane shared by the detectors: a few amplitudes per
+    observation replace a coefficient per detector. Off-axis rays cross the half-wave plate and
+    the elements in front of it at an angle, which polarizes unpolarized light along the plane of
+    incidence, increasingly with the field angle.
 
-    With `quadrupole_order` instead, the field is the one that optics symmetric about their axis
-    produce. With $\zeta = (-\eta - i\xi) / R$ the complex position of a detector in the focal
-    plane, the polarization makes exactly two turns around the axis, $P = \zeta^2 g(|\zeta|^2)$,
-    and grows as the square of the field angle near the axis. `quadrupole_order` is the number of
-    terms of the polynomial $g$ in $|\zeta|^2$. An axis shifted from the centre of the focal plane
-    adds to the field, to first order in the shift, a polarization linear in $\zeta$ and a uniform
-    one: `decentred` includes them. The field has `quadrupole_order` complex amplitudes, or
-    three times as many if `decentred`.
+    With `hwpss_4f`, each wafer adds a leakage in proportion to the HWP-synchronous signal of its
+    detectors at four times the HWP angle, $h_d$: $Q + iU = c_w h_d T_d$ for detector $d$ of wafer
+    $w$, with one complex amplitude $c_w$ per wafer. The imperfections of the half-wave plate that
+    produce this signal also turn the temperature into polarization.
 
     Examples:
         Leakage following the instrumental polarization of the optics, up to fourth order across
@@ -897,14 +944,22 @@ class T2PConfig:
             t2p:
                 fit_band: [0.03, 0.15]
                 decimation_factor: 10
-                zernike_order: 4
+                field:
+                    kind: zernike
+                    order: 4
+                    uniform: true
 
-        The quadrupolar field of optics whose axis may be off the centre of the focal plane, to
-        the first correction in the field angle: 6 complex amplitudes
+        The quadrupolar field of optics whose axis may be off the centre of the focal plane, a
+        uniform polarization, and the leakage of each wafer that follows the 4f HWP-synchronous
+        signal of its detectors
 
             t2p:
                 fit_band: [0.004, 0.1]
-                quadrupole_order: 2
+                field:
+                    kind: quadrupole
+                    order: 1
+                    uniform: true
+                hwpss_4f: true
     """
 
     fit_band: tuple[float, float] | None = None
@@ -913,29 +968,9 @@ class T2PConfig:
     decimation_factor: int = 1
     """Decimation factor applied to the I template before fitting."""
 
-    zernike_order: int | None = None
-    """Highest radial order of the polarization field over the focal plane.
-
-    `None` fits a free coefficient per detector instead.
-    """
-
-    quadrupole_order: int | None = None
-    """Number of terms of the quadrupolar polarization field over the focal plane.
-
-    `None` for no such field: the leakage is then a Zernike field if `zernike_order` is set, and a
-    free coefficient per detector otherwise. Exclusive with `zernike_order`.
-    """
-
-    decentred: bool = True
-    """Whether the quadrupolar field includes the terms of an axis shifted from the centre of the
-    focal plane. Only with `quadrupole_order`."""
-
-    zernike_radius: float = 0.31
-    """Focal-plane radius $R$ in radians, scaling the detector coordinates of the field.
-
-    The default covers the Simons Observatory SATs, whose detectors lie within 17.5 degrees of the
-    boresight.
-    """
+    field: FieldConfig | None = None
+    """The polarization field the leakage follows; `None` fits a free coefficient per detector
+    instead."""
 
     quadratic: bool = False
     r"""Whether the leakage has a term quadratic in the temperature stream, for a response of the
@@ -945,19 +980,13 @@ class T2PConfig:
     fluctuation $(T - \bar T)^2$, band-passed alike, with amplitudes of its own: per detector, or
     a field of its own over the focal plane. It doubles the memory of the template."""
 
-    joint_qu: bool = True
-    r"""Whether Q and U share one complex field, $\mathrm{Re}$ on Q and $\mathrm{Im}$ on U, or each
-    fit their own. Only with `zernike_order` or `quadrupole_order`."""
+    hwpss_4f: bool = False
+    """Whether each wafer has a leakage that follows the 4f HWP-synchronous signal of its
+    detectors (sotodlib data only). Only with `field`."""
 
     def __post_init__(self) -> None:
-        if self.zernike_order is not None and self.zernike_order < 0:
-            raise ValueError(f"'zernike_order' must be >= 0, got {self.zernike_order}")
-        if self.quadrupole_order is not None and self.quadrupole_order < 1:
-            raise ValueError(f"'quadrupole_order' must be >= 1, got {self.quadrupole_order}")
-        if self.zernike_order is not None and self.quadrupole_order is not None:
-            raise ValueError("'zernike_order' and 'quadrupole_order' are exclusive")
-        if self.zernike_radius <= 0:
-            raise ValueError(f"'zernike_radius' must be positive, got {self.zernike_radius}")
+        if self.hwpss_4f and self.field is None:
+            raise ValueError("'hwpss_4f' needs 'field': a coefficient per detector absorbs it")
 
 
 @dataclass
@@ -966,13 +995,13 @@ class CommonModeConfig:
 
     The window and the half-wave plate emit radiation that is partly polarized. All the detectors
     look through them, so they see the same polarization pattern across the focal plane, rising
-    and falling together. The pattern is the quadrupolar field of [`T2PConfig`][], or any
-    polynomial field with `polynomial_order`, and each of its modes has its own timestream, a cubic
-    B-spline of time: a few spline coefficients per knot replace a signal in every detector. The amplitudes are shared by all the detectors of a run,
-    so fit one band at a time. They are always solved for with the map, never marginalized.
+    and falling together. The pattern is `field`, and each of its modes has its own timestream, a
+    cubic B-spline of time: a few spline coefficients per knot replace a signal in every detector.
+    The amplitudes are shared by all the detectors of a run, so fit one band at a time. They are
+    always solved for with the map, never marginalized.
 
     The uniform mode, equal for every detector, has the same effect as the polarization of the
-    sky, so it removes sky signal at the time scales of the spline: it is off by default.
+    sky, so it removes sky signal at the time scales of the spline: leave `field.uniform` off.
 
     Examples:
         The quadrupolar field and the term of a shifted axis, two complex amplitudes per knot, one
@@ -986,27 +1015,11 @@ class CommonModeConfig:
     """Samples between the knots of the time dependence. The amplitudes follow time scales longer
     than about twice the knot spacing."""
 
-    quadrupole_order: int = 1
-    """Number of terms of the quadrupolar field, as in [`T2PConfig`][]."""
-
-    decentred: bool = True
-    """Whether the field includes the terms of an axis shifted from the centre of the focal plane,
-    as in [`T2PConfig`][]."""
-
-    uniform: bool = False
-    """Whether the field includes the polarization uniform across the focal plane."""
-
-    polynomial_order: int | None = None
-    r"""Highest degree of a polynomial field, in place of the quadrupolar one.
-
-    The field is every monomial $\zeta^p \bar\zeta^q$ with $1 \le p + q \le$ `polynomial_order`
-    (and the constant if `uniform`): $(n + 1)(n + 2) / 2 - 1$ complex amplitudes per knot, any
-    smooth polarization pattern across the focal plane, not only the quadrupolar one. At order 2
-    it holds the quadrupolar field and the term of a shifted axis. `quadrupole_order` and
-    `decentred` are then ignored."""
-
-    radius: float = 0.31
-    """Focal-plane radius $R$ in radians, scaling the detector coordinates of the field."""
+    field: FieldConfig = field(
+        default_factory=lambda: FieldConfig(kind='quadrupole', order=1, uniform=False)
+    )
+    """The polarization pattern over the focal plane, by default the quadrupolar field and the
+    terms of a shifted axis."""
 
     per_wafer: bool = False
     """Whether each wafer has its own amplitudes of the field, instead of one for the whole focal
@@ -1015,12 +1028,6 @@ class CommonModeConfig:
     def __post_init__(self) -> None:
         if self.samples_per_knot < 1:
             raise ValueError(f"'samples_per_knot' must be >= 1, got {self.samples_per_knot}")
-        if self.quadrupole_order < 1:
-            raise ValueError(f"'quadrupole_order' must be >= 1, got {self.quadrupole_order}")
-        if self.polynomial_order is not None and self.polynomial_order < 1:
-            raise ValueError(f"'polynomial_order' must be >= 1, got {self.polynomial_order}")
-        if self.radius <= 0:
-            raise ValueError(f"'radius' must be positive, got {self.radius}")
 
 
 @dataclass
@@ -1085,7 +1092,7 @@ class TemplatesConfig:
     """Ground pickup template, binned in (azimuth, elevation)."""
 
     wafer_slots: int = field(default=7, metadata={'template': False})
-    """Number of wafer slots of the focal plane, over which the templates `per_wafer` group the
+    """Number of wafer slots of the focal plane, over which the templates per wafer group the
     detectors (see [`ReaderField.WAFER_SLOTS`][furax.mapmaking.ReaderField])."""
 
     regularization: float = field(default=0.0, metadata={'template': False})
@@ -1127,9 +1134,7 @@ class TemplatesConfig:
     @property
     def detectors_share_amplitudes(self) -> bool:
         """Whether an enabled template has amplitudes that several detectors share."""
-        t2p = self.t2p is not None and (
-            self.t2p.zernike_order is not None or self.t2p.quadrupole_order is not None
-        )
+        t2p = self.t2p is not None and self.t2p.field is not None
         azimuth = self.azimuth_synchronous is not None and (
             self.azimuth_synchronous.per_wafer or self.azimuth_synchronous.across_observations
         )
@@ -1368,6 +1373,10 @@ class SotodlibConfig:
 
     noise_source: Literal['preprocess', 'mapmaking'] = 'preprocess'
     """Precomputed noise model to use: preprocessing fits, or the mapmaking white-noise estimate."""
+
+    hwpss_stats: str = 'pre_hwpss_stats'
+    """Name of the preprocessing record of the HWP-synchronous signal fit, whose 4f coefficients
+    couple the T2P leakage of `T2PConfig.hwpss_4f`."""
 
     def __post_init__(self) -> None:
         if self.downsample < 1:

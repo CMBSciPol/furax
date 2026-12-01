@@ -11,6 +11,7 @@ from furax.mapmaking.config import (
     AzimuthSynchronousConfig,
     BinsConfig,
     CommonModeConfig,
+    FieldConfig,
     HWPSynchronousConfig,
     PolynomialOrders,
     SplineDriftConfig,
@@ -22,14 +23,10 @@ from furax.mapmaking.templates import (
     azimuth_synchronous_templates,
     build_templates,
     common_mode_templates,
-    polarization_field_couplings,
-    polynomial_couplings,
     required_reader_fields,
     spline_drift_templates,
     t2p_templates,
     wafer_groups,
-    winding_couplings,
-    zernike_couplings,
 )
 from furax.mapmaking.templates._builders import (
     _bin_weights,
@@ -45,13 +42,12 @@ from furax.mapmaking.templates._builders import (
     t2p_basis,
 )
 from furax.mapmaking.templates.bases import TensorBasis
+from furax.mapmaking.templates.field import polarization_field
 from furax.mapmaking.templates.pomme import PommeProjectionOperator
 from furax.math import bspline
-from furax.math.zernike import zernike
-from furax.obs import HWPOperator, LinearPolarizerOperator, QURotationOperator, TODFormat
+from furax.obs import TODFormat
 from furax.obs.coords import xieta_to_quat
-from furax.obs.stokes import StokesIQU
-from tests.mapmaking.templates.helpers import TOL, wrap
+from tests.mapmaking.templates.helpers import TOL, detector_angles, wrap
 
 
 def spline_4f_hwp_basis(
@@ -436,63 +432,42 @@ def test_build_templates_needs_an_active_template():
         build_templates(TemplatesConfig(), _data(None), TODFormat((N_DETS, N_SAMPS), jnp.float64))
 
 
-def _detector_angles():
-    r = jr.split(jr.key(5), 3)
-    xi, eta = (jr.uniform(k, (N_DETS,), minval=-0.2, maxval=0.2) for k in r[:2])
-    return xi, eta, jr.uniform(r[2], (N_DETS,), maxval=jnp.pi)
-
-
-@pytest.mark.parametrize('order', [0, 2])
-def test_zernike_couplings_of_one_stream_are_a_cos_sin_pair_per_polynomial(order):
-    xi, eta, gamma = _detector_angles()
-    coupling = zernike_couplings(xi, eta, gamma, order, 0.31)
-    modes = [(n, m) for n in range(order + 1) for m in range(-n, n + 1, 2)]
-    assert coupling.shape == (N_DETS, 2 * len(modes))
-    x, y = xi / 0.31, eta / 0.31
-    first = zernike(*modes[-1], x, y)
-    assert_allclose(coupling[:, -2], first * jnp.cos(2 * gamma))
-    assert_allclose(coupling[:, -1], first * jnp.sin(2 * gamma))
-
-
-def test_zernike_couplings_of_q_and_u_are_the_real_and_imaginary_parts_of_one_field():
-    xi, eta, gamma = _detector_angles()
-    coupling = zernike_couplings(xi, eta, gamma, 2, 0.31, streams='qu')
-    assert coupling.shape == (2, N_DETS, 12)
-    c = jr.normal(jr.key(6), (6, 2))  # (Re, Im) of each polynomial
-    field = sum(
-        complex(*c[k]) * zernike(n, m, xi / 0.31, eta / 0.31)
-        for k, (n, m) in enumerate((n, m) for n in range(3) for m in range(-n, n + 1, 2))
-    )
-    leakage = field * jnp.exp(2j * gamma)
-    assert_allclose(coupling @ c.ravel(), jnp.stack([leakage.real, leakage.imag]), atol=1e-12)
-
-
-def test_zernike_couplings_reject_other_streams_than_q_and_u():
-    xi, eta, gamma = _detector_angles()
-    with pytest.raises(ValueError, match='Q and U streams only'):
-        zernike_couplings(xi, eta, gamma, 1, 0.31, streams='qi')
-
-
-@pytest.mark.parametrize(
-    'field',
-    [{'zernike_order': 2}, {'quadrupole_order': 2}],  # 6 complex functions each
-    ids=['zernike', 'quadrupole'],
-)
+@pytest.mark.parametrize('kind', ['zernike', 'quadrupole'])  # 6 complex functions each at order 2
 @pytest.mark.parametrize(
     ('joint_qu', 'per', 'shape'), [(True, (), (1, 12)), (False, ('stream',), (2, 1, 12))]
 )
-def test_t2p_field_shares_its_amplitudes_between_the_detectors(field, joint_qu, per, shape):
+def test_t2p_field_shares_its_amplitudes_between_the_detectors(kind, joint_qu, per, shape):
     tod_format = TODFormat((N_DETS, N_SAMPS), jnp.float64, stokes='IQU')
-    config = T2PConfig(**field, joint_qu=joint_qu)
+    config = T2PConfig(field=FieldConfig(kind, 2, uniform=True, joint_qu=joint_qu))
     template = t2p_templates(config, _field_data('IQU'), tod_format)['t2p']
     assert template.per == per and template.in_structure.shape == shape
     assert not template.per_detector
     assert ReaderField.Q_BORE_DET in required_reader_fields(TemplatesConfig(t2p=config))
 
 
+@pytest.mark.parametrize('joint_qu', [True, False], ids=['joint', 'per-stream'])
+def test_polarization_field_is_the_leakage_on_q_and_u(joint_qu):
+    # whether or not Q and U share their amplitudes, the field of each stream's amplitudes leaks
+    # as its real part on Q and its imaginary part on U
+    tod_format = TODFormat((N_DETS, N_SAMPS), jnp.float64, stokes='IQU')
+    config = T2PConfig(
+        field=FieldConfig(kind='quadrupole', order=2, uniform=True, joint_qu=joint_qu)
+    )
+    template = t2p_templates(config, _field_data('IQU'), tod_format)['t2p']
+    amplitudes = jr.normal(jr.key(10), (1 if joint_qu else 2, 12))  # (stream, mode)
+    xi, eta, gamma = detector_angles(N_DETS)
+    field = polarization_field(config.field, xi, eta, amplitudes) * jnp.exp(2j * gamma)
+    expected = jnp.stack([field[0].real, field[-1].imag])
+    leakage = jnp.einsum('sdm,sm->sd', template.coupling, amplitudes)
+    assert_allclose(leakage, expected, atol=1e-12)
+
+
 @pytest.mark.parametrize(
     ('field', 'shape'),
-    [({}, (N_DETS, 2)), ({'quadrupole_order': 2}, (2, 12))],
+    [
+        ({}, (N_DETS, 2)),
+        ({'field': FieldConfig(kind='quadrupole', order=2, uniform=True)}, (2, 12)),
+    ],
     ids=['per-detector', 'quadrupole'],
 )
 def test_quadratic_t2p_has_amplitudes_for_each_term(field, shape):
@@ -502,146 +477,27 @@ def test_quadratic_t2p_has_amplitudes_for_each_term(field, shape):
     assert template.in_structure.shape[-len(shape) :] == shape
 
 
-def test_polarization_field_couplings_of_q_and_u_are_the_leakage_of_a_complex_field():
-    _, _, gamma = _detector_angles()
-    re, im = jr.normal(jr.key(7), (2, N_DETS, 3))
-    fields = re + 1j * im
-    c = jr.normal(jr.key(8), (3, 2))  # (Re, Im) of each function
-    coupling = polarization_field_couplings(fields, gamma, streams='qu')
-    assert coupling.shape == (2, N_DETS, 6)
-    leakage = (fields @ (c[:, 0] + 1j * c[:, 1])) * jnp.exp(2j * gamma)
-    assert_allclose(coupling @ c.ravel(), jnp.stack([leakage.real, leakage.imag]), atol=1e-12)
-
-
-def test_polarization_field_couplings_of_one_stream_are_the_real_and_imaginary_parts():
-    _, _, gamma = _detector_angles()
-    re, im = jr.normal(jr.key(9), (2, N_DETS, 2))
-    fields = re + 1j * im
-    coupling = polarization_field_couplings(fields, gamma)
-    assert coupling.shape == (N_DETS, 4)
-    w = fields * jnp.exp(2j * gamma)[:, None]
-    assert_allclose(coupling[:, 0::2], w.real, atol=1e-12)
-    assert_allclose(coupling[:, 1::2], w.imag, atol=1e-12)
-
-
-def test_polarization_field_couplings_reject_other_streams_than_q_and_u():
-    with pytest.raises(ValueError, match='Q and U streams only'):
-        polarization_field_couplings(jnp.ones((N_DETS, 1)), jnp.zeros(N_DETS), streams='qi')
-
-
-@pytest.mark.parametrize(
-    ('decentred', 'uniform', 'exponents'),
-    [
-        (True, True, [(0, 0), (1, 0), (2, 0), (2, 1), (3, 0), (3, 1)]),
-        (False, False, [(2, 0), (3, 1)]),
-    ],
-    ids=['decentred', 'centred'],
-)
-def test_winding_couplings_are_those_of_the_monomials_by_degree_and_turns(
-    decentred, uniform, exponents
-):
-    # the modes are the monomials ζ^p ζ̄^q of ζ = (-η - iξ) / R, by degree p + q, then by turns
-    # p - q: two turns about the axis for a centred one
-    xi, eta, gamma = _detector_angles()
-    zeta = (-eta - 1j * xi) / 0.31
-    fields = jnp.stack([zeta**p * jnp.conj(zeta) ** q for p, q in exponents], axis=-1)
-    coupling = winding_couplings(
-        xi, eta, gamma, 2, 0.31, decentred=decentred, uniform=uniform, streams='qu'
-    )
-    assert_allclose(coupling, polarization_field_couplings(fields, gamma, streams='qu'), atol=TOL)
-
-
-def test_winding_couplings_are_the_demodulated_response_to_a_radial_leakage():
-    # The leakage is a polarization field of the focal plane, passed through the HWP and the
-    # analyzer of each detector, then demodulated at 4× the HWP angle. A detector whose analyzer is
-    # along the direction of its own position angle φ = arg ζ sees a polarization along the radius
-    # in full; the field Q + iU = ζ² is such a radial polarization.
-    xi, eta, gamma = _detector_angles()
-    zeta = (-eta - 1j * xi) / 0.31
-    n_det, n_samp = gamma.size, 64
-    shape = (n_det, n_samp)
-    field = jnp.broadcast_to(zeta[:, None] ** 2, shape)
-    sky = StokesIQU(jnp.ones(shape), field.real, field.imag)
-
-    radial = QURotationOperator.create(shape, jnp.float64, 'IQU', angles=jnp.angle(zeta)[:, None])
-    polarizer = LinearPolarizerOperator.create(shape=shape, dtype=jnp.float64, stokes='IQU')
-    along_radius = (polarizer @ radial)(sky)
-    assert_allclose(along_radius, 0.5 * (1 + jnp.abs(field)), atol=TOL)
-
-    # whole turns of the HWP, so that the lock-in sums are exact
-    psi = jnp.broadcast_to(jnp.pi * jnp.arange(n_samp) / n_samp, shape)
-    rot = QURotationOperator.create(shape, jnp.float64, 'IQU', angles=gamma[:, None])
-    hwp = HWPOperator.create(shape, jnp.float64, 'IQU', angles=psi)
-    tod = (polarizer @ rot @ hwp)(sky)
-    demodulated = jnp.stack(
-        [
-            4 * jnp.mean(tod * jnp.cos(4 * psi), axis=-1),
-            4 * jnp.mean(tod * jnp.sin(4 * psi), axis=-1),
-        ]
-    )  # (stream, det): Q and U
-
-    coupling = winding_couplings(
-        xi, eta, gamma, 1, 0.31, decentred=False, uniform=False, streams='qu'
-    )  # (stream, det, mode): the amplitude of the mode ζ² is (Re, Im) = (1, 0)
-    assert_allclose(demodulated, coupling[..., 0], atol=TOL)
-
-
-def test_winding_couplings_reject_a_radial_order_below_one():
-    xi, eta, gamma = _detector_angles()
-    with pytest.raises(ValueError, match="'radial_order' must be >= 1"):
-        winding_couplings(xi, eta, gamma, 0, 0.31)
-
-
-def test_polynomial_couplings_are_those_of_the_monomials_by_degree_and_turns():
-    # the modes are the monomials ζ^p ζ̄^q with 1 <= p + q <= order, by degree p + q, then by
-    # turns p - q
-    xi, eta, gamma = _detector_angles()
-    zeta = (-eta - 1j * xi) / 0.31
-    exponents = [(0, 1), (1, 0), (0, 2), (1, 1), (2, 0)]
-    fields = jnp.stack([zeta**p * jnp.conj(zeta) ** q for p, q in exponents], axis=-1)
-    coupling = polynomial_couplings(xi, eta, gamma, 2, 0.31, streams='qu')
-    assert_allclose(coupling, polarization_field_couplings(fields, gamma, streams='qu'), atol=TOL)
-    with_constant = polynomial_couplings(xi, eta, gamma, 2, 0.31, uniform=True, streams='qu')
-    assert with_constant.shape[-1] == coupling.shape[-1] + 2
-
-
-def test_polynomial_couplings_of_order_two_span_the_winding_couplings():
-    xi, eta, gamma = _detector_angles()
-    poly = polynomial_couplings(xi, eta, gamma, 2, 0.31, streams='qu')  # (stream, det, mode)
-    winding = winding_couplings(
-        xi, eta, gamma, 1, 0.31, decentred=True, uniform=False, streams='qu'
-    )
-    a = poly.reshape(-1, poly.shape[-1])
-    b = winding.reshape(-1, winding.shape[-1])
-    coef = jnp.linalg.lstsq(a, b)[0]
-    assert_allclose(a @ coef, b, atol=1e-8)
-
-
-def test_polynomial_couplings_reject_an_order_below_one():
-    xi, eta, gamma = _detector_angles()
-    with pytest.raises(ValueError, match="'order' must be >= 1"):
-        polynomial_couplings(xi, eta, gamma, 0, 0.31)
-
-
 def _field_data(stokes: str) -> dict:
     """The fields the polarization templates are built from: those of `_data` and the detector
     quaternions."""
-    quaternions = jnp.stack(xieta_to_quat(*_detector_angles()).to_components(), -1)
+    quaternions = jnp.stack(xieta_to_quat(*detector_angles(N_DETS)).to_components(), -1)
     return _data(stokes) | {ReaderField.Q_BORE_DET: quaternions}
 
 
 @pytest.mark.parametrize(
-    ('config', 'n_modes'),
+    ('field', 'n_modes'),
     [
-        (CommonModeConfig(samples_per_knot=30), 4),  # the quadrupole and the shifted axis
-        (CommonModeConfig(samples_per_knot=30, uniform=True), 6),
-        (CommonModeConfig(samples_per_knot=30, quadrupole_order=2, decentred=False), 4),
-        (CommonModeConfig(samples_per_knot=30, polynomial_order=2), 10),  # 5 complex monomials
-        (CommonModeConfig(samples_per_knot=30, polynomial_order=3, uniform=True), 20),
+        (None, 4),  # the default: the quadrupole and the shifted axis
+        (FieldConfig('quadrupole', 1, uniform=True), 6),
+        (FieldConfig('quadrupole', 2, uniform=False, shifted_axis=False), 4),
+        (FieldConfig('polynomial', 2, uniform=False), 10),  # 5 complex monomials
+        (FieldConfig('polynomial', 3, uniform=True), 20),
+        (FieldConfig('zernike', 2, uniform=False), 10),  # all but the uniform
     ],
 )
-def test_common_mode_has_one_spline_per_mode_shared_by_the_detectors(config, n_modes):
+def test_common_mode_has_one_spline_per_mode_shared_by_the_detectors(field, n_modes):
     tod_format = TODFormat((N_DETS, N_SAMPS), jnp.float64, stokes='IQU')
+    config = CommonModeConfig(30) if field is None else CommonModeConfig(30, field)
     template = common_mode_templates(config, _field_data('IQU'), tod_format)['common_mode']
     assert template.streams == 'qu' and template.per == ()
     assert template.in_structure.shape == (N_SAMPS // 30 + 2, n_modes)  # (spline, mode)
@@ -678,6 +534,29 @@ def test_per_wafer_templates_share_their_amplitudes_within_a_wafer(config, shape
     assert not template.per_detector
     assert_array_equal(template.det_groups, wafer_groups(data[ReaderField.WAFER_SLOTS], 7))
     assert template.in_structure.shape == shape
+
+
+def test_t2p_hwpss_couples_each_wafer_through_the_4f_hwpss():
+    # Q + iU = c_w h_d T_d: one complex amplitude per wafer, h in the frame of the streams
+    tod_format = TODFormat((N_DETS, N_SAMPS), jnp.float64, stokes='IQU')
+    slots = jnp.array([[0], [3], [3]])
+    h = jnp.array([1.0 + 0.5j, -0.3 + 2.0j, 0.7 - 1.1j])
+    data = _field_data('IQU') | {
+        ReaderField.WAFER_SLOTS: slots,
+        ReaderField.HWPSS_4F: jnp.stack([h.real, h.imag], axis=-1),
+    }
+    field = FieldConfig(kind='quadrupole', order=1, uniform=True)
+    config = TemplatesConfig(t2p=T2PConfig(field=field, hwpss_4f=True))
+    assert {ReaderField.HWPSS_4F, ReaderField.WAFER_SLOTS} <= required_reader_fields(config)
+    templates = build_templates(config, data, tod_format)[0]
+    assert {name: t.in_structure.shape for name, t in templates.items()} == {
+        't2p': (1, 6),  # 1, ζ, ζ²
+        't2p_hwpss': (7, 1, 2),  # (wafer, basis, mode)
+    }
+    c = jr.normal(jr.key(12), (7, 2))  # (wafer, (Re, Im))
+    leakage = jnp.einsum('sdm,dm->sd', templates['t2p_hwpss'].coupling, c[slots[:, 0]])
+    expected = jax.lax.complex(c[slots[:, 0], 0], c[slots[:, 0], 1]) * h
+    assert_allclose(leakage, jnp.stack([expected.real, expected.imag]), atol=1e-12)
 
 
 def test_bins_on_a_fixed_range_hold_the_same_azimuth_in_every_observation():

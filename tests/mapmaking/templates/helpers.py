@@ -1,4 +1,5 @@
 import jax.numpy as jnp
+import jax.random as jr
 from jax import Array
 
 from furax.mapmaking.templates import Template, TemplateOperator
@@ -21,3 +22,10 @@ def adjoint_residual(basis: Basis, coeffs: Array, signal: Array) -> float:
     lhs = jnp.vdot(basis(coeffs), signal)
     rhs = jnp.vdot(coeffs, basis.T(signal))
     return float(jnp.abs(lhs - rhs))
+
+
+def detector_angles(n_dets: int) -> tuple[Array, Array, Array]:
+    """Random focal-plane positions (xi, eta) within 0.2 rad of the boresight, and angles gamma."""
+    r = jr.split(jr.key(5), 3)
+    xi, eta = (jr.uniform(k, (n_dets,), minval=-0.2, maxval=0.2) for k in r[:2])
+    return xi, eta, jr.uniform(r[2], (n_dets,), maxval=jnp.pi)

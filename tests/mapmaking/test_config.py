@@ -12,6 +12,7 @@ from furax.mapmaking.config import (
     CommonModeConfig,
     DiagnosticsConfig,
     ExplicitGapsConfig,
+    FieldConfig,
     GapsConfig,
     GapTreatment,
     HealpixConfig,
@@ -164,10 +165,12 @@ def test_use_templates_follows_the_enabled_templates(templates: TemplatesConfig,
         (lambda: MapMakingConfig(max_buckets=0), 'max_buckets must be >= 1'),
         (lambda: SotodlibConfig(downsample=0), 'downsample must be >= 1'),
         (lambda: MapMakingConfig(detector_tile_size=-1), 'detector_tile_size must be >= 0'),
-        (lambda: T2PConfig(zernike_order=-1), 'zernike_order'),
-        (lambda: T2PConfig(quadrupole_order=0), 'quadrupole_order'),
-        (lambda: T2PConfig(zernike_order=2, quadrupole_order=1), 'exclusive'),
-        (lambda: T2PConfig(zernike_radius=0.0), 'zernike_radius'),
+        (lambda: FieldConfig('zernike', -1, uniform=True), 'order'),
+        (lambda: FieldConfig('quadrupole', 0, uniform=True), 'order'),
+        (lambda: FieldConfig('zernike', 0, uniform=False), 'uniform'),
+        (lambda: FieldConfig('quadrupole', 1, uniform=True, radius=0.0), 'radius'),
+        (lambda: T2PConfig(hwpss_4f=True), 'hwpss_4f'),
+        (lambda: CommonModeConfig(samples_per_knot=0), 'samples_per_knot'),
         (lambda: SplineDriftConfig(samples_per_knot=0), 'samples_per_knot must be >= 1'),
         (lambda: SplineDriftConfig(samples_per_knot={'qu': -1}), 'samples_per_knot must be >= 1'),
         (lambda: AzimuthSynchronousConfig(n_knots={'qu': 3}), 'n_knots must be >= 4'),
@@ -194,10 +197,12 @@ def test_use_templates_follows_the_enabled_templates(templates: TemplatesConfig,
         'max_buckets',
         'downsample',
         'detector_tile_size',
-        'zernike_order',
-        'quadrupole_order',
-        'zernike-quadrupole-exclusive',
-        'zernike_radius',
+        'field-order-zernike',
+        'field-order-quadrupole',
+        'field-empty-zernike',
+        'field-radius',
+        't2p-hwpss-without-field',
+        'common-mode-samples_per_knot',
         'samples_per_knot',
         'samples_per_knot-per-stream',
         'n_knots',
@@ -321,19 +326,6 @@ def test_pomme_rejects_short_interval(tau: int):
 
 
 class TestCommonMode:
-    @pytest.mark.parametrize(
-        ('kwargs', 'match'),
-        [
-            ({'samples_per_knot': 0}, 'samples_per_knot'),
-            ({'quadrupole_order': 0}, 'quadrupole_order'),
-            ({'polynomial_order': 0}, 'polynomial_order'),
-            ({'radius': 0.0}, 'radius'),
-        ],
-    )
-    def test_rejects_invalid_values(self, kwargs, match):
-        with pytest.raises(ValueError, match=match):
-            CommonModeConfig(**kwargs)
-
     def test_requires_demodulated_qu_data(self):
         templates = TemplatesConfig(common_mode=CommonModeConfig())
         with pytest.raises(ValueError, match='common-mode template requires demodulated=True'):

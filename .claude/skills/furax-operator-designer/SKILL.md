@@ -92,7 +92,7 @@ template and the rules that actually bite. The essentials:
   makes `T` return `self`.
 
 Iterate with `uv run python …`. Format and lint generated code:
-`uvx prek ruff-format --files <f>` then `uvx prek ruff-check --files <f>`.
+`uv run prek ruff-format --files <f>` then `uv run prek ruff-check --files <f>`.
 
 ## Step 4 — Verify against the math, not against itself
 
@@ -182,8 +182,8 @@ notebook with tracebacks.
   for similar cases, the float64 autouse fixture (already global via `tests/conftest.py`), and the
   math-anchored checks from Step 4 (`as_matrix` vs an independent reference, property checks, and the
   adjoint check only if `transpose` is overridden).
-- Format / lint / type-check the touched files: `uvx prek ruff-format`, `uvx prek ruff-check`,
-  `uvx prek mypy`. Then `uv run pytest <file> -v`.
+- Format / lint / type-check the touched files: `uv run prek ruff-format`,
+  `uv run prek ruff-check`, `uv run prek ty`. Then `uv run pytest <file> -v`.
 - Still produce `design.md` and an executed notebook unless told otherwise.
 
 ## References

@@ -57,9 +57,9 @@ To ensure that your code passes the quality checks, you can use our [pre-commit]
 We recommend using [`prek`](https://prek.j178.dev/) to run the pre-commit hooks.
 
 ```bash
-uvx prek install  # install pre-commit hooks; every commit will trigger them
-uvx prek run      # run hooks on demand (staged files)
-uvx prek run -a   # run hooks (all files)
+uv run prek install  # install pre-commit hooks; every commit will trigger them
+uv run prek run      # run hooks on demand (staged files)
+uv run prek run -a   # run hooks (all files)
 ```
 
 ## Citing Furax

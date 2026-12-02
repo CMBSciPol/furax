@@ -8,7 +8,7 @@ Write every code comment, piece of documentation, PR description, and GitHub iss
 
 Base public-facing text on the final code, complete final diff, relevant issue, and verified evidence. Explain the observable behavior or problem before implementation details. Use established technical terminology and the actual names of types, functions, files, and invariants.
 
-Do not mention discarded alternatives, intermediate edits, private instructions, tool usage, branch or draft status, local test commands, or session history. Do not describe reverted changes as part of the final change.
+Do not mention discarded alternatives, intermediate edits, private instructions, tool usage, branch or draft status, local test commands, or session history. Do not describe reverted changes as part of the final change. The options weighed for a choice, and the attempts that were dropped, are the exception: their place is the issue and its comments (see Issues).
 
 Preserve useful human-written comments unless the code change makes them inaccurate.
 
@@ -32,7 +32,7 @@ In replies to the user, do not write LaTeX unless they explicitly ask for it: wr
 ## Guidelines
 
 - Before adding a new operator or test, read an existing one in the same module and mirror its patterns.
-- Always run `uvx prek --files <files>` when you are done with your task, and address errors.
+- Always run `uv run prek --files <files>` when you are done with your task, and address errors.
 - Naming: `PascalCase` for classes/operators (e.g. `BeamOperator`), `snake_case` for functions/variables. Single-quote strings, 100-char lines (enforced by ruff).
 - Use comments purposefully. Do not narrate code. Explain invariants and unusual patterns.
 - Imports at top of file. Valid exceptions: circular imports, lazy loading.
@@ -42,7 +42,7 @@ In replies to the user, do not write LaTeX unless they explicitly ask for it: wr
 - Prefer `furax.tree` over `jax.tree` and `jax.tree_util`. In particular use the elementwise helpers (`tree.add`, `tree.sub`, `tree.mul`, `tree.dot`, `tree.zeros_like` etc.) instead `jax.tree.map(jnp.add, ...)` and friends.
 - Call operators directly (`op(x)`), not `op.mv(x)`. Reserve `mv` for the method definition in an operator subclass.
 - Use new-style typed key arrays `jax.random.key()` instead of legacy uint32 `jax.random.PRNGKey()`.
-- Order the methods of a class, and the functions of a module, so the file reads top-down from interface to implementation: dunder methods first, then the public ones, then the private helpers, each helper placed after the code that calls it (callers before callees). This applies to new code; do not reorder existing code just to comply.
+- Order the methods of a class, and the functions of a module, so the file reads top-down from interface to implementation: dunder methods first, then the public ones, then the private helpers, each helper placed after the code that calls it (callers before callees). A helper shared by several callers goes after the first of them. This applies to new code; do not reorder existing code just to comply.
 
 ### Docstrings
 
@@ -77,10 +77,53 @@ def foo(x: Float[jax.Array, ' n'], scale: float = 1.0) -> Float[jax.Array, ' n']
     """
 ```
 
+## Public API
+
+A public symbol is complete when it is exported from the `__init__.py` of its package and listed in its `__all__`, documented by its docstring, tested and entered in the changelog.
+
+## Issues
+
+The implementation choices are made in the issue: it states the problem, the options weighed and the one that is retained, with the reasons.
+
+When a change needs a decision that is the human's to take (see When to ask first), create an issue that explains the pros and cons of each option: the decision is taken there.
+
+An attempt that was dropped without being the subject of a decision goes in a comment of the issue or of the pull request.
+
+## Branches
+
+Create a branch from `origin/main`, after a `git fetch`: the local `main` may be behind. Leave alone the branches, the worktrees and the untracked files that are not yours.
+
+## Committing
+
+The pre-commit hooks run on every commit and are the same checks the CI runs, so a commit that fails them would fail the CI too. Fix the findings rather than bypassing them with `--no-verify`.
+
+Before committing, `git add` each file that is meant to be committed — by path, never `git add -A`, which would sweep in unwanted files — then run `uv run prek run`: it checks the staged files only, exactly as the commit hook will, and is far cheaper than a full sweep. A file git does not know yet is checked by nothing, so new files must be added first. The CI runs the hooks on the whole tree (`uv run prek run --all-files`).
+
+Format the commit message with Conventional Commits:
+
+`<type>[(<scope>)]: <description>`
+
+- type: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert
+- scope: optional, lowercase, the affected module/package
+- description: imperative mood, no period
+- The whole subject line, type and scope included, stays under 72 chars
+- Add `BREAKING CHANGE:` in the footer for breaking changes
+
 ## Pull Requests
 
+- A pull request carries one change: a defect met on the way, unrelated to it, goes in an issue of its own.
+- Create it with the GitHub CLI: `gh pr create --base <target-branch> --head <source-branch> --title <title> --body <description>`. The title follows Conventional Commits (see Committing). The description links the issue that the pull request closes (`Closes #<number>`): the implementation choices are there and are not repeated.
 - A PR branch carries a single commit. Before pushing to it, squash the branch (e.g. `git reset --soft origin/main && git commit`) and force-push with `--force-with-lease`. This is the one case where force-pushing is expected; it never applies to `main`.
 - The commit message and the PR description describe the final change as a whole, the way it will read in `main`'s history: subject = PR title, body = what changed and why. Rewrite them when the change evolves; do not narrate review rounds or superseded versions.
+- After each push, follow the CI with `gh pr checks <number> --watch` and fix what fails.
+- Never merge a pull request unless instructed to do so, and never push to `main`.
+- Once a pull request is merged, remove the local branch and the associated worktree, then switch to `main` and pull the changes.
+
+## Documentation
+
+A change carries the documentation it makes untrue, in the same pull request, and every revision pushed to it keeps the two in step: never a follow-up. That is the docstrings, `README.md`, the pages under `docs/` and the changelog.
+
+A limit is stated as it stands today, in the present tense, with the issue that will lift it when there is one.
 
 ## Changelog
 
@@ -97,6 +140,18 @@ The API reference is generated from `src/furax` by the `api-autonav` plugin: a n
 
 A user-guide page whose content is executable code is a Jupyter notebook (`docs/user-guide/*.ipynb`), not a Markdown file: `docs/build.sh` executes it and converts it to the Markdown page the nav references (the generated page and its figures are git-ignored). pytest collects every notebook (`nb_test_files`) and fails when a cell raises, so the published snippets cannot silently rot; outputs are stripped on commit by the nbstripout hook. Markdown remains for pages without runnable code.
 
+## Releases
+
+"Create the release vX.Y.Z" (« créer la release vX.Y.Z ») is the instruction to carry out the steps below, the merge of the release pull request and the publication included. Stop and ask when a check fails.
+
+1. **Check the version.** After a `git fetch --tags`, the tag `vX.Y.Z` does not exist yet, and `X.Y.Z` follows the latest tag. The changes under `[Unreleased]` in `docs/development/changelog.md` are not empty and match the version, by Semantic Versioning: a patch release holds only fixes, and while the major version is 0, a breaking change bumps the minor version. No file holds the version of the package: hatch-vcs takes it from the tag.
+2. **Date the changelog**, in a pull request `chore: release vX.Y.Z` that only changes `docs/development/changelog.md`:
+   - the changes under `[Unreleased]` move to a section `## [X.Y.Z] - YYYY-MM-DD`, dated today, under an empty `## [Unreleased]` section;
+   - at the bottom of the file, the link of `[unreleased]` compares `vX.Y.Z` with `HEAD`, and a new link `[X.Y.Z]` compares the previous tag with `vX.Y.Z`.
+3. **Merge it** once the CI passes, as a squash whose subject is that of the commit followed by the PR number, and whose body is that of the commit: `gh pr merge <number> --squash --subject '<subject> (#<number>)' --body-file <body>`.
+4. **Create the release** on the merge commit, given by its full SHA, with the GitHub CLI: `gh release create vX.Y.Z --target <sha> --title 'Furax vX.Y.Z' --notes-file <notes>`, the notes being the section of the version in the changelog, under the heading `## What's Changed` in place of its own. The release creates the tag, and starts the `Release to PyPI` workflow.
+5. **Follow the workflow** until it ends, then check that the version is on PyPI. If it fails, report it, and leave the release and its tag: deleting them is the human's decision.
+
 ## When to ask first
 
 - Don't add or remove dependencies (`uv add`/`uv remove`) without confirming.
@@ -107,6 +162,9 @@ A user-guide page whose content is executable code is a Jupyter notebook (`docs/
 ## Testing
 
 - Add tests for new behaviour: cover success, failure, and edge cases.
+- A fix starts with a test that reproduces the bug: run it and see it fail before writing the fix.
+- A test checks a result against a reference — an analytical value or an independent implementation — not against the output of the code it tests, and not only its shape or its finiteness. A function that is meant to be compiled, differentiated or batched is also tested under `jax.jit`, `jax.grad` or `jax.vmap`.
+- A test is never weakened to make it pass: loosening a tolerance, or adding a `skip`, an `xfail` or a `flaky` rerun, is a decision (see Issues).
 - Use `@pytest.mark.parametrize` for multiple similar inputs: consolidate tests that only differ in input/expected values into a single parametrized test.
 - Tests mirror the `/src` layout.
 - `tests/conftest.py` holds the session-scope autouse fixtures every test sees, and gives the run 8 host devices via `XLA_FLAGS`.
@@ -131,6 +189,10 @@ Nearly all of the wall time is XLA compilation of small kernels, not the numeric
 - `-n auto` (pytest-xdist) spreads the suite over the available cores, which is the practical local check.
 - A session fixture points JAX's persistent compilation cache at `.pytest_cache/jax`, so a re-run compiles only what changed. Set `FURAX_TEST_NO_COMPILATION_CACHE=1` to measure against cold compilation, or `FURAX_TEST_COMPILATION_CACHE_DIR` to relocate it. Deleting the directory is always safe.
 - A test costs roughly what it compiles. Adding a case that reuses shapes already covered is close to free; one that introduces a new shape, dtype, or Stokes combination is not.
+
+## Performance
+
+A performance claim comes with its measurement, in the pull request: the figures before and after the change, and how they were taken. A timing excludes the JIT compilation, is the minimum over several runs and comes from a process with a fixed number of threads.
 
 ## Architecture
 

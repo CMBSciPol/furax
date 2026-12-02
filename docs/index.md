@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/furax_logo.svg" alt="Furax logo" width="300">
+</p>
+
 # Furax Documentation
 
 **Furax** is a Framework for Unified and Robust data Analysis with JAX, providing building

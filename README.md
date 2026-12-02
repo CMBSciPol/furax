@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/CMBSciPol/furax/main/docs/assets/furax_logo.svg" alt="Furax logo" width="300">
+</p>
+
 # Furax
 
 [![PyPI version](https://img.shields.io/pypi/v/furax)](https://pypi.org/project/furax/)

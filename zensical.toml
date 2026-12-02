@@ -8,6 +8,11 @@ repo_url = "https://github.com/CMBSciPol/furax"
 repo_name = "CMBSciPol/furax"
 edit_uri = "edit/main/docs/"
 
+# Sources of the logo (docs/assets/furax_logo.svg), not part of the site
+exclude_docs = """
+/logo/
+"""
+
 # https://zensical.org/docs/setup/navigation/
 nav = [
   { "Home" = "index.md" },

@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WhiteNoiseModel.from_net`, `WhiteNoiseModel.from_std` and `OneOverFNoiseModel.from_net` build a model from its NET or its standard deviation per sample (#531)
 - `toeplitz_inverse_covariance` builds the banded Toeplitz inverse covariance of any noise model from its PSD (#531)
 - `SymmetricBandToeplitzOperator.banded_inverse` approximates the inverse of the operator with the same band (#531)
+- `periodogram` estimates the PSD of each channel from one periodogram of the whole TOD, its flagged samples filled unless `NoiseFitConfig.fill_gaps` is off, as a `Periodogram` that carries the duration each channel spans (#533)
 
 ### Changed
 
@@ -106,9 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `AtmosphericNoiseModel` → `OneOverFNoiseModel`
   - `NoiseModel.inverse_operator` → `toeplitz_inverse_covariance(model, ...)` and `operator` → its `banded_inverse`, or `inverse_covariance` and `covariance` on `WhiteNoiseModel`; all take the `sample_rate` of the TOD
   - `NoiseModel.to_white_noise_model` → `white`
-  - `fit_psd_model`, `fit_white_noise_model` and `fit_atmospheric_psd_model` → `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit`, which fit a PSD from `padding_aware_welch` over the frequencies the caller keeps
+  - `fit_psd_model`, `fit_white_noise_model` and `fit_atmospheric_psd_model` → `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit`, which fit a PSD over the frequencies the caller keeps
   - `NoiseModel.to_operator_fourier`, `to_array`, `l2_loss`, `log_psd` and `n_detectors` are removed
   - `apodization_window` moves to `furax.mapmaking.noise.toeplitz`
+- **Breaking:** `OneOverFNoiseModel` takes a positive `alpha` and the PSD $\sigma^2 (f^\alpha + f_k^\alpha) / (f^\alpha + f_0^\alpha)$; its fit also fits `f0`, and keeps `alpha` below 6 and `fk` below the Nyquist frequency (#533)
+- **Breaking:** the noise fit estimates the PSD with `periodogram` instead of Welch segments: `padding_aware_welch` and `NoiseFitConfig.nperseg` are removed, and `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit` take a `Periodogram` (#533)
 
 ### Fixed
 

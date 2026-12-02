@@ -1346,7 +1346,7 @@ requires-dist = [
     { name = "fastquat", specifier = ">=1.0b2" },
     { name = "healpy", specifier = ">=1.19.0" },
     { name = "jax", specifier = ">=0.11.0,!=0.12.0.*,!=0.12.1" },
-    { name = "jax-cadre", marker = "extra == 'mapmaking'", specifier = ">=0.1.2" },
+    { name = "jax-cadre", marker = "extra == 'mapmaking'", specifier = ">=0.2.0" },
     { name = "jax-healpy", extras = ["recommended"], specifier = ">=0.8" },
     { name = "jaxtyping", specifier = ">=0.3.9" },
     { name = "lineax", specifier = ">=0.1.1" },
@@ -1764,7 +1764,7 @@ cuda13 = [
 
 [[package]]
 name = "jax-cadre"
-version = "0.1.3"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "equinox" },
@@ -1774,9 +1774,9 @@ dependencies = [
     { name = "optax" },
     { name = "optimistix" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f5/48/996e719969c7bbc9de621deee651b7b9e420dd3c51514d81226923ec0446/jax_cadre-0.1.3.tar.gz", hash = "sha256:c2c47bdca71c000f96a798fcd6350415646d9b963d5626f3fe3954c6bfa63591", size = 24657, upload-time = "2026-07-06T22:10:01.616Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/81/2c/789f8b4062c648207f90c3599977e10b8cd86abecbd4dfbe90351a1bcc3e/jax_cadre-0.2.0.tar.gz", hash = "sha256:e26034dbbf6f8d58da9aa72a6fca6dfd76c45dd33214de40d60508539785e53a", size = 23798, upload-time = "2026-11-23T15:50:07.561Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9d/44/db66a2de5f5d4065a824c4db617a5a7c715bd83d0732392b7b31814da62b/jax_cadre-0.1.3-py3-none-any.whl", hash = "sha256:d1950e499843517cf5ac47cbb73619e0667f23db3bc0420c235b8a90fd6dc792", size = 23451, upload-time = "2026-07-06T22:10:00.371Z" },
+    { url = "https://files.pythonhosted.org/packages/50/08/757a3255e227e2ec2f00a76380dd7a45afabf04c355fa02c0769fbf4bc1f/jax_cadre-0.2.0-py3-none-any.whl", hash = "sha256:1c74c86981af2799a2802551b5c858535766fadbb96eef2da819388174a83df9", size = 22653, upload-time = "2026-11-23T15:50:06.412Z" },
 ]
 
 [[package]]

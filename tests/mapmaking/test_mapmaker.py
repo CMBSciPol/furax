@@ -21,7 +21,6 @@ from furax.mapmaking.config import (
     HWPSynchronousConfig,
     LandscapeConfig,
     NestedConfig,
-    NoiseFitConfig,
     NoiseSource,
     PointingConfig,
     SkyPatch,
@@ -226,8 +225,8 @@ class TestBuckets:
 
     @pytest.mark.parametrize('stokes', ['I', 'IQU'])
     def test_maps_do_not_depend_on_bucketing(self, stokes):
-        # Unit weights: a fitted noise level would see the padded samples and so depend on the
-        # bucket's envelope, which is not what is under test here.
+        # Unit weights: a fitted noise model samples the spectrum on the frequency grid of the
+        # bucket's envelope, so it depends slightly on the bucketing, which is not under test here.
         observations = self._observations()
         one = _config('healpix', stokes, identity_noise=True)
         many = _config('healpix', stokes, identity_noise=True, max_buckets=3)
@@ -236,20 +235,6 @@ class TestBuckets:
         assert eqx.tree_equal(one_result.hit_map, many_result.hit_map)
         assert eqx.tree_equal(one_result.map, many_result.map, rtol=1e-10, atol=1e-12)
         assert eqx.tree_equal(one_result.icov, many_result.icov, rtol=1e-10, atol=1e-12)
-
-    def test_fitted_noise_does_not_depend_on_bucketing(self):
-        # The Welch segment is longer than the shortest observation, so an unclipped fit would
-        # average a segment straddling its padding, differently in each bucketing.
-        observations = self._observations()
-        one = _config('healpix', 'I', max_buckets=1, nperseg=1024)
-        many = _config('healpix', 'I', max_buckets=3, nperseg=1024)
-        maker = MultiObservationMapMaker(one).prepare(observations)
-        assert maker.fit_config.weighting.fitting.nperseg == min(self.N_SAMPLES)
-        one_result = maker.make_maps()
-        many_result = MultiObservationMapMaker(many).make_maps(observations)
-        assert eqx.tree_equal(one_result.hit_map, many_result.hit_map)
-        assert eqx.tree_equal(one_result.icov, many_result.icov, rtol=1e-10, atol=1e-12)
-        assert eqx.tree_equal(one_result.map, many_result.map, rtol=1e-10, atol=1e-12)
 
     def test_failed_observation_in_a_bucket(self):
         # the failing observation is the short one, alone in its bucket once split
@@ -290,14 +275,6 @@ class TestBuckets:
             assert n_samples in (100, 125)
             assert reader.out_structure['sample_data'].shape[-1] == n_samples
         accumulate(maker)
-
-    def test_welch_segment_is_clipped_to_the_true_length_of_padded_buffers(self):
-        config = _config('healpix', 'I', nperseg=1024)
-        config.fft_friendly_sample_count = True
-        observations = [FakeLazyObservation(seed=0, n_samples=97)]
-        maker = MultiObservationMapMaker(config).prepare(observations)
-        assert maker.layout.buckets[0].envelope.sample_count == 100
-        assert maker.fit_config.weighting.fitting.nperseg == 97
 
     def test_bucket_envelope_covers_toeplitz_support(self):
         config = self._correlated_config(correlation_length=64)
@@ -395,7 +372,6 @@ def _config(
     ordering: Literal['nest', 'ring'] = 'ring',
     identity_noise: bool = False,
     max_buckets: int = 1,
-    nperseg: int = 512,
 ) -> MapMakingConfig:
     if landscape_type == 'healpix':
         lc = LandscapeConfig(stokes=stokes, healpix=HealpixConfig(nside=16, ordering=ordering))
@@ -415,7 +391,6 @@ def _config(
         landscape=lc,
         weighting=WeightingConfig(
             mode=WeightingMode.IDENTITY if identity_noise else WeightingMode.DIAGONAL,
-            fitting=NoiseFitConfig(nperseg=nperseg),
         ),
         sotodlib=SotodlibConfig(demodulated=True) if demodulated else None,
         pomme_tau=pomme_tau,

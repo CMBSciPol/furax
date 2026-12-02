@@ -12,7 +12,7 @@ from furax.tree import normal_like
 
 from ..config import NoiseFitConfig
 from ._base import NoiseModel
-from .spectrum import variance_per_sample
+from .spectrum import Periodogram, variance_per_sample
 
 
 @jax.tree_util.register_dataclass
@@ -85,8 +85,7 @@ class WhiteNoiseModel(NoiseModel):
     @classmethod
     def fit(
         cls,
-        f: Float[Array, ' freq'],
-        psd: Float[Array, '*channels freq'],
+        periodogram: Periodogram,
         *,
         keep: Bool[Array, ' freq'] | None = None,
         config: NoiseFitConfig | None = None,
@@ -94,16 +93,16 @@ class WhiteNoiseModel(NoiseModel):
         """The white level of each channel, from its PSD.
 
         The level is the square root of the mean of the PSD over the kept frequencies above
-        `config.high_freq_nyquist` of the Nyquist frequency, the highest frequency of `f`.
+        `config.high_freq_nyquist` of the Nyquist frequency, the highest frequency of the
+        periodogram.
 
         Args:
-            f: The frequencies of the PSD, in Hz, as
-                [`padding_aware_welch`][furax.mapmaking.noise.padding_aware_welch] returns them.
-            psd: The PSD of each channel, the frequencies last.
+            periodogram: The PSD of each channel, as [`periodogram`][] returns it.
             keep: Whether each frequency enters the fit; `None` keeps them all.
             config: Fit options.
         """
         config = config or NoiseFitConfig()
+        f, psd, _ = periodogram
         keep = jnp.ones(f.shape, dtype=bool) if keep is None else keep
         threshold = f[-1] * config.high_freq_nyquist
         flat = psd.reshape(-1, f.size)

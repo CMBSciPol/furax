@@ -10,7 +10,7 @@ N_DRAWS = 20_000
 SIGMA = jnp.array([0.5, 1.0, 2.0])
 WHITE = WhiteNoiseModel(SIGMA)
 ONE_OVER_F = OneOverFNoiseModel(
-    sigma=SIGMA, alpha=jnp.full(3, -2.0), fk=jnp.array([0.5, 1.0, 2.0]), f0=jnp.full(3, 0.1)
+    sigma=SIGMA, alpha=jnp.full(3, 2.0), fk=jnp.array([0.5, 1.0, 2.0]), f0=jnp.full(3, 0.1)
 )
 
 

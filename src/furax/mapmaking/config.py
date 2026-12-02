@@ -186,9 +186,6 @@ class SolverConfig:
 class NoiseFitConfig:
     r"""Options for fitting a parametric $1/f$ noise model to each detector's TOD PSD."""
 
-    nperseg: int = 2_048
-    """Welch window length in samples."""
-
     max_iter: int = 100
     """Maximum number of minimiser iterations."""
 
@@ -206,6 +203,12 @@ class NoiseFitConfig:
 
     high_freq_nyquist: float = 0.02
     r"""PSD at $f >$ `high_freq_nyquist` $\times f_\mathrm{Nyquist}$ assumed white."""
+
+    fill_gaps: bool = True
+    """Fill the flagged samples before estimating the PSD, rather than use the values they hold.
+
+    See [`periodogram`][noise.periodogram]. The fill keeps the low-frequency drift from leaking
+    through the gaps into all frequencies, but biases the PSD when many samples are flagged."""
 
     mask_hwp_harmonics: bool = True
     """Mask HWP harmonics: $1f$, $2f$, $4f$."""

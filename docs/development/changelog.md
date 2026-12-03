@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `StackedEnsemble.by_segment` views an ensemble grouped in segments as one member per segment (#507)
 - `LowRankFourierOperator` takes modes shared by all frequency bins (#528)
 - The Furax logo, in the README and on the documentation home page (#542)
+- `furax.tree.partition` and `furax.tree.combine` split a pytree by a predicate on its leaves and merge the parts back; `furax.tree.is_array` tests for a JAX or NumPy array (#519)
 
 ### Changed
 

@@ -10,7 +10,6 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import lineax as lx
-import numpy as np
 from jax import Array
 from jax._src.typing import DType
 from jax.core import Tracer
@@ -19,7 +18,7 @@ from jaxtyping import Inexact, PyTree, Scalar, ScalarLike
 
 from furax._config import Config, ConfigState
 from furax.tree import add as tree_add
-from furax.tree import zeros_like
+from furax.tree import is_array, zeros_like
 
 from ._ensembles import Ensemble, ListEnsemble, lift, map_reduce
 from .utils import register_dataclass_with_keys
@@ -356,7 +355,7 @@ class AbstractLinearOperator(ABC):
         """
         leaves, treedef = jax.tree.flatten(self)
         aval = tuple(
-            ('array', leaf.shape, leaf.dtype) if _is_array(leaf) else _hashable(leaf)
+            ('array', leaf.shape, leaf.dtype) if is_array(leaf) else _hashable(leaf)
             for leaf in leaves
         )
         return (type(self), treedef, aval)
@@ -613,10 +612,6 @@ def _group_by_signature(operands: list[AbstractLinearOperator]) -> list[list[int
     for i, op in enumerate(operands):
         groups.setdefault(op._static_signature, []).append(i)
     return list(groups.values())
-
-
-def _is_array(leaf: Any) -> bool:
-    return isinstance(leaf, jax.Array | np.ndarray)
 
 
 def _hashable(leaf: Any) -> Hashable:

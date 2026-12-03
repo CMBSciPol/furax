@@ -226,7 +226,7 @@ def _filled(
     # Optional M_b N M_b preconditioner (covariance from the noise model).
     preconditioner = None
     if config.gaps.fill_options.precondition:
-        cov = model.noise_operator(config.weighting.correlation_length, inverse=False)
+        cov = model.covariance(config.weighting)
         m_bad = model.M.complement()
         preconditioner = (m_bad @ cov @ m_bad).reduce()
     return gap_fill(

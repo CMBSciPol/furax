@@ -11,7 +11,7 @@ from astropy import wcs
 from jaxtyping import Array, Bool, Float
 
 from furax.mapmaking import AbstractSatelliteObservation, FileBackedLazyObservation
-from furax.mapmaking.noise import AtmosphericNoiseModel, NoiseModel
+from furax.mapmaking.noise import OneOverFNoiseModel
 from furax.obs.landscapes import HealpixLandscape, ProjectionType, StokesLandscape
 
 
@@ -97,9 +97,9 @@ class LBSObservation(AbstractSatelliteObservation[lbs.Observation]):
         spin_angles = jnp.array(psi, dtype=jnp.float64)
         return pixel_indices, spin_angles
 
-    def get_noise_model(self) -> None | NoiseModel:
-        return AtmosphericNoiseModel(
-            sigma=jnp.array(self.data.net_ukrts * 1e-6),
+    def get_noise_model(self) -> None | OneOverFNoiseModel:
+        return OneOverFNoiseModel.from_net(
+            net=jnp.array(self.data.net_ukrts * 1e-6),
             alpha=jnp.array(-self.data.alpha),
             fk=jnp.array(self.data.fknee_mhz * 1e-3),
             f0=jnp.array(self.data.fmin_hz),

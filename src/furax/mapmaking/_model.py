@@ -22,8 +22,23 @@ from furax.obs.stokes import Stokes, ValidStokesLiteral
 from ._gaps import GapSplineOperator, GapSplines
 from ._observation import ReaderField, _sample_rate, real_extent
 from .acquisition import build_acquisition_operator
-from .config import GapTreatment, MapMakingConfig, NoiseSource, TemplatesConfig, WeightingMode
-from .noise import AtmosphericNoiseModel, NoiseModel, WhiteNoiseModel, padding_aware_welch
+from .config import (
+    GapTreatment,
+    MapMakingConfig,
+    NoiseFitConfig,
+    NoiseSource,
+    TemplatesConfig,
+    WeightingConfig,
+    WeightingMode,
+)
+from .noise import (
+    NoiseModel,
+    OneOverFNoiseModel,
+    WhiteNoiseModel,
+    padding_aware_welch,
+    toeplitz_inverse_covariance,
+)
+from .noise.toeplitz import apodization_window
 from .templates import TemplateOperator, build_templates
 from .templates.gram import BlockGram, factor, template_gram
 from .templates.pomme import PommeProjectionOperator
@@ -109,24 +124,20 @@ class TileModel:
         valid_detectors = ~(over_flagged | over_gap_budget)[:, None]
         M = _mask_projector(mask, valid_detectors, tod_format=tod_format)
         noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples)
-        Ninv = _noise_operator(
-            noise_model,
-            tod_format,
-            sample_rate,
-            config.weighting.correlation_length,
-            inverse=True,
-        )
+        white = noise_model.white().inverse_covariance(tod_format.structure, sample_rate)
+        if config.weighting.diagonal_matrix:
+            Ninv = white
+        else:
+            Ninv = toeplitz_inverse_covariance(
+                noise_model, tod_format.structure, sample_rate, config.weighting.correlation_length
+            )
         W: WeightOperator | NestedWeightOperator
         if config.gap_treatment == GapTreatment.NESTED:
-            # Minimum-variance correlated-noise weight; the white-noise weight preconditions its
-            # linear inner solve
-            white = noise_model.to_white_noise_model().inverse_operator(tod_format.structure)
-            # the correlated noise models build a banded inverse
+            # Nested treatment => correlated weight (Toeplitz)
             assert isinstance(Ninv, SymmetricBandToeplitzOperator)
             W = NestedWeightOperator.create(Ninv, M, config.gaps.nested, white)
         else:
-            # Plain masked weights, only exact for diagonal W. With explicit gaps, the normal
-            # system takes N⁻¹ unmasked from it, the gap amplitudes standing for the flagged samples
+            # Plain masked weight (exact with diagonal W, explicit gap treatment possible)
             W = WeightOperator.create(Ninv, M)
         F = (
             PommeProjectionOperator(config.pomme_tau, in_structure=tod_format.structure)
@@ -195,22 +206,22 @@ class TileModel:
         assert isinstance(self.W, WeightOperator)
         return (self.H.T @ self.M @ self.W.weight @ self.F).reduce()
 
-    def noise_operator(
-        self, correlation_length: int, *, inverse: bool = True
-    ) -> AbstractLinearOperator:
-        """Build the (inverse) noise covariance operator."""
-        return _noise_operator(
+    def covariance(self, weighting: WeightingConfig) -> AbstractLinearOperator:
+        """The noise covariance of the TOD, in the representation of the `weighting`."""
+        if weighting.diagonal_matrix:
+            return self.noise_model.white().covariance(self.tod_format.structure, self.sample_rate)
+        inverse = toeplitz_inverse_covariance(
             self.noise_model,
-            self.tod_format,
+            self.tod_format.structure,
             self.sample_rate,
-            correlation_length,
-            inverse=inverse,
+            weighting.correlation_length,
         )
+        return inverse.banded_inverse(apodization_window(weighting.correlation_length))
 
     def diag_W(self) -> WeightOperator:
         """The weight of the tile under the white part of its noise, with its mask."""
-        white = self.noise_model.to_white_noise_model()
-        inv = _noise_operator(white, self.tod_format, self.sample_rate, inverse=True)
+        white = self.noise_model.white()
+        inv = white.inverse_covariance(self.tod_format.structure, self.sample_rate)
         return WeightOperator.create(inv, self.M)
 
     def deprojected_weight(
@@ -259,8 +270,6 @@ def _noise_model(
     The samples past the first `n_samples`, padding, are left out of a fit; all count without it.
     """
     fs = _sample_rate(data[ReaderField.TIMESTAMPS])
-    nsamp = tod_format.n_samples
-
     # One noise model covers every stream of a demodulated TOD: its per-detector parameters carry
     # the leading stream axis.
     lead = (
@@ -269,33 +278,32 @@ def _noise_model(
         else (tod_format.n_streams, *tod_format.det_shape)
     )
     if config.weighting.mode == WeightingMode.IDENTITY:
-        return WhiteNoiseModel(sigma=jnp.ones(lead, dtype=tod_format.dtype)), fs
+        return WhiteNoiseModel.from_std(jnp.ones(lead, dtype=tod_format.dtype), fs), fs
     if config.weighting.source == NoiseSource.FIT:
         fit_config = config.weighting.fitting
-        noise_model_class = WhiteNoiseModel if config.binned else AtmosphericNoiseModel
+        noise_model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
         fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
 
+        nsamp = tod_format.n_samples
         samples = tod_format.as_array(data[ReaderField.SAMPLE_DATA]).reshape(-1, nsamp)
         sample_padding = 0 if n_samples is None else nsamp - n_samples
         # the segments that hold a flagged sample are left out of the estimate, for every stream
         valid = jnp.broadcast_to(_sample_mask(data, config), (*lead, nsamp)).reshape(-1, nsamp)
-        f, Pxx = padding_aware_welch(
+        f, psd = padding_aware_welch(
             samples,
             sample_padding,
             fs=fs,
             nperseg=fit_config.nperseg,
             valid=valid,
         )
-        flat_model = noise_model_class.fit_psd_model(
-            f, Pxx, sample_rate=fs, hwp_frequency=fhwp, config=fit_config
-        )
-        # restore the leading axes on each (flattened-detector) parameter array
-        noise_model = jax.tree.map(lambda p: p.reshape(lead + p.shape[1:]), flat_model)
+        keep = _fit_frequencies(f, fs, fhwp, fit_config)
+        psd = psd.reshape(*lead, f.size)
+        noise_model = noise_model_class.fit(f, psd, keep=keep, config=fit_config)
     else:
         fits = data[ReaderField.NOISE_MODEL_FITS]  # (*lead, 4), already a plain array
-        noise_model = AtmosphericNoiseModel(*jnp.moveaxis(fits, -1, 0))
+        noise_model = OneOverFNoiseModel(*jnp.moveaxis(fits, -1, 0))
         if config.binned:
-            noise_model = noise_model.to_white_noise_model()
+            noise_model = noise_model.white()
     return noise_model, fs
 
 
@@ -338,23 +346,28 @@ def _over_flagged(
     return (jnp.arange(mask.shape[0]) < n_detectors) & (flagged > max_flagged_fraction * n_samples)
 
 
-def _noise_operator(
-    noise_model: NoiseModel,
-    tod_format: TODFormat,
-    sample_rate: Array,
-    correlation_length: int | None = None,
-    *,
-    inverse: bool = True,
-) -> AbstractLinearOperator:
-    """The (inverse) noise covariance operator of a tile.
+def _fit_frequencies(
+    f: Float[Array, ' freq'],
+    sample_rate: Float[Array, ''],
+    hwp_frequency: Float[Array, ''],
+    config: NoiseFitConfig,
+) -> Bool[Array, ' freq']:
+    """The frequencies a noise fit uses: in the range of `config`, out of the harmonics it masks.
 
-    ``correlation_length`` sets the Toeplitz band for correlated (atmospheric) models; it is unused
-    by white-noise models and may be omitted for them.
+    The masked bands, `config.freq_mask_width` wide, are those of the 1st, 2nd and 4th harmonics
+    of the HWP and of the 1st and 2nd of the pulse tube cooler, as `config` selects them.
     """
-    build = noise_model.inverse_operator if inverse else noise_model.operator
-    return build(
-        tod_format.structure, sample_rate=sample_rate, correlation_length=correlation_length
-    )
+    nyquist = sample_rate / 2
+    keep = (f >= nyquist * config.min_freq_nyquist) & (f < nyquist * config.max_freq_nyquist)
+    centres = []
+    if config.mask_hwp_harmonics:
+        centres += [n * jnp.abs(hwp_frequency) for n in (1, 2, 4)]
+    if config.mask_ptc_harmonics:
+        centres += [n * config.ptc_freq for n in (1, 2)]
+    half_width = config.freq_mask_width / 2
+    for centre in centres:
+        keep &= (f < centre - half_width) | (f >= centre + half_width)
+    return keep
 
 
 def _hwp_frequency(

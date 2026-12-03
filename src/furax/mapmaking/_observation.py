@@ -30,7 +30,7 @@ from furax.obs.stokes import (
     ValidStokesLiteral,
 )
 
-from .noise import NoiseModel
+from .noise import OneOverFNoiseModel
 
 
 class ReaderField(StrEnum):
@@ -264,11 +264,12 @@ class AbstractObservation[T](ABC):
             np.multiply(stream, scale, out=stream_out)
         return tods
 
-    def get_demodulated_noise_model(self, stokes: ValidStokesLiteral = 'IQU') -> NoiseModel:
-        """Returns a single noise model covering every requested stream.
+    def get_demodulated_noise_model(self, stokes: ValidStokesLiteral = 'IQU') -> OneOverFNoiseModel:
+        """The precomputed 1/f model of the noise of each detector in each requested stream.
 
-        Its per-detector parameters carry a leading Stokes axis, so I/Q/U may have distinct
-        fit values without being separate models.
+        Its parameters carry a leading Stokes axis, so I/Q/U may have distinct fit values without
+        being separate models. Like [`get_noise_model`][], it holds no correlation across
+        detectors or streams.
 
         Subclasses that support demodulated data should override this method.
         """
@@ -320,8 +321,11 @@ class AbstractObservation[T](ABC):
         """Obtain pointing information and spin angles from the observation."""
 
     @abstractmethod
-    def get_noise_model(self) -> None | NoiseModel:
-        """Load a pre-computed noise model from the data, if present. Otherwise, return None."""
+    def get_noise_model(self) -> None | OneOverFNoiseModel:
+        """The precomputed 1/f model of the noise of each detector, or `None` if the data hold none.
+
+        Each detector is described on its own: the model holds no correlation across detectors.
+        """
 
     @abstractmethod
     def get_q_sky_bore(self) -> Float[np.ndarray, 'samp 4']:

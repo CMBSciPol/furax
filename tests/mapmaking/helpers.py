@@ -27,7 +27,7 @@ from furax.mapmaking import (
 from furax.mapmaking._accumulated import AccumulatedModel
 from furax.mapmaking._bucket import AMPLITUDE_KINDS, amplitude_kinds
 from furax.mapmaking.config import HealpixConfig, LandscapeConfig, MapMakingConfig, PointingConfig
-from furax.mapmaking.noise import AtmosphericNoiseModel, NoiseModel
+from furax.mapmaking.noise import OneOverFNoiseModel
 from furax.obs.coords import xieta_to_quat
 from furax.obs.landscapes import ProjectionType, StokesLandscape
 from furax.obs.stokes import Stokes, ValidStokesLiteral
@@ -113,13 +113,13 @@ class FakeObservation(AbstractObservation[None]):
         ]
         return Stokes.class_for(stokes).from_array(self._scaled_tods(streams, 1.0, out))
 
-    def get_demodulated_noise_model(self, stokes: ValidStokesLiteral = 'IQU') -> NoiseModel:
-        # One white-noise fit per Stokes component. Rows match AtmosphericNoiseModel's
+    def get_demodulated_noise_model(self, stokes: ValidStokesLiteral = 'IQU') -> OneOverFNoiseModel:
+        # One white-noise fit per Stokes component. Rows match OneOverFNoiseModel's
         # fields: (sigma, alpha, fk, f0).
         n = self._n_dets
         fit = np.stack([np.ones(n), np.ones(n), np.ones(n), 1e-5 * np.ones(n)], axis=0)
         fits = np.stack([fit for _ in stokes], axis=1)
-        return AtmosphericNoiseModel(*fits)
+        return OneOverFNoiseModel(*fits)
 
     def get_detector_offset_angles(self) -> Float[np.ndarray, ' dets']:
         return np.zeros(self._n_dets, dtype=np.float64)
@@ -141,7 +141,7 @@ class FakeObservation(AbstractObservation[None]):
     def get_pointing_and_spin_angles(self, landscape: StokesLandscape):
         raise NotImplementedError
 
-    def get_noise_model(self) -> None | NoiseModel:
+    def get_noise_model(self) -> None | OneOverFNoiseModel:
         return None
 
     def get_q_sky_bore(self) -> Float[np.ndarray, 'samp 4']:
@@ -228,7 +228,7 @@ class FakeGroundObservation(FakeObservation, AbstractGroundObservation[None]):
     intervals, scan masks) the azimuth and interval templates need, plus a finite precomputed
     noise model.
 
-    The precomputed ``AtmosphericNoiseModel`` sidesteps fitting a 1/f model to the synthetic
+    The precomputed ``OneOverFNoiseModel`` sidesteps fitting a 1/f model to the synthetic
     white TODs (which yields NaN); use ``weighting.source = PRECOMPUTED``.
     """
 
@@ -251,10 +251,13 @@ class FakeGroundObservation(FakeObservation, AbstractGroundObservation[None]):
     def get_right_scan_mask(self) -> Float[np.ndarray, ' a']:
         return (np.arange(self._n_samples) % 2 == 1).astype(np.float64)
 
-    def get_noise_model(self) -> NoiseModel:
+    def get_noise_model(self) -> OneOverFNoiseModel:
         n = self._n_dets
-        return AtmosphericNoiseModel(
-            sigma=jnp.ones(n), alpha=-jnp.ones(n), fk=0.1 * jnp.ones(n), f0=1e-3 * jnp.ones(n)
+        return OneOverFNoiseModel(
+            sigma=jnp.ones(n),
+            alpha=-jnp.ones(n),
+            fk=0.1 * jnp.ones(n),
+            f0=1e-3 * jnp.ones(n),
         )
 
 

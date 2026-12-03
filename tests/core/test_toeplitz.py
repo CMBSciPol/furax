@@ -158,3 +158,38 @@ def test_stokes_input_matrix_is_block_diagonal_over_streams_and_detectors():
     assert_allclose(matrix, expected)
     # the matrix acts as the operator on the flattened stream-major TOD
     assert_allclose(matrix @ x.data.ravel(), op(x).data.ravel(), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize('method', ['dense', 'overlap_save_parallel'])
+def test_banded_inverse_keeps_the_band_and_method(method: str):
+    op = SymmetricBandToeplitzOperator(
+        jnp.array([[2.0, 0.5, 0.1], [1.0, 0.0, 0.0]]),
+        in_structure=jax.ShapeDtypeStruct((2, 16), jnp.float64),
+        method=method,
+    )
+    inv = op.banded_inverse()
+    assert inv.band_values.shape == op.band_values.shape
+    assert inv.method == op.method
+    assert inv.fft_size == op.fft_size
+    assert inv.in_structure == op.in_structure
+    # a diagonal band inverts exactly
+    assert_allclose(inv.band_values[1], [1.0, 0.0, 0.0])
+
+
+def test_banded_inverse_inverts_a_well_conditioned_band():
+    # a band with a flat spectrum (2 ± 0.2): its inverse decays fast and the cut drops little
+    op = SymmetricBandToeplitzOperator(
+        jnp.array([2.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        in_structure=jax.ShapeDtypeStruct((64,), jnp.float64),
+    )
+    product = op.banded_inverse().as_matrix() @ op.as_matrix()
+    # away from the edges, where the band of the inverse is cut by the matrix boundary
+    assert_allclose(product[8:-8, 8:-8], np.eye(64)[8:-8, 8:-8], atol=1e-9)
+
+
+def test_banded_inverse_applies_the_window():
+    op = SymmetricBandToeplitzOperator(
+        jnp.array([2.0, 0.5]), in_structure=jax.ShapeDtypeStruct((6,), jnp.float64)
+    )
+    window = jnp.array([1.0, 0.5])
+    assert_allclose(op.banded_inverse(window).band_values, op.banded_inverse().band_values * window)

@@ -18,9 +18,9 @@ from jaxtyping import Inexact, PyTree, Scalar, ScalarLike
 
 from furax._config import Config, ConfigState
 from furax.tree import add as tree_add
-from furax.tree import is_array, zeros_like
+from furax.tree import combine, is_array, partition, zeros_like
 
-from ._ensembles import Ensemble, ListEnsemble, lift, map_reduce
+from ._ensembles import Ensemble, ListEnsemble, _is_abstract, lift, map_reduce
 from .utils import register_dataclass_with_keys
 
 if TYPE_CHECKING:
@@ -310,7 +310,14 @@ class AbstractLinearOperator(ABC):
 
     @property
     def out_structure(self) -> PyTree[jax.ShapeDtypeStruct]:
-        return jax.eval_shape(self.mv, self.in_structure)
+        # Abstract leaves are passed to `jax.eval_shape` to reach `mv` as tracers.
+        # The other leaves stay constants: some `mv` need their values, e.g. a boolean mask.
+        placeholders, concrete = partition(self, _is_abstract)
+        return jax.eval_shape(
+            lambda p, x: combine(p, concrete).mv(x),
+            placeholders,
+            self.in_structure,
+        )
 
     @property
     def in_size(self) -> int:

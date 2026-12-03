@@ -411,7 +411,8 @@ class ObservationReader[T](AbstractReader):
                 model = if_none_raise_error(obs.get_noise_model())
             else:
                 model = obs.get_demodulated_noise_model(stokes=stokes)
-            fits = model.to_array()
+            # the fields of the 1/f model, in order, so that `OneOverFNoiseModel(*fits)` rebuilds it
+            fits = jnp.stack(jax.tree.leaves(model), axis=-1)
             return jax.tree.map(cast, fits)
 
         def get_timestamps(obs: AbstractObservation[T]) -> Any:

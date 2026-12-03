@@ -10,6 +10,7 @@ from jaxtyping import Array, Float, Inexact, PyTree
 from furax.tree import ravel, unravel
 
 from ._base import AbstractLinearOperator, symmetric
+from .utils import rfft_folds
 
 __all__ = [
     'LowRankFourierOperator',
@@ -184,11 +185,7 @@ class LowRankFourierOperator(AbstractLinearOperator):
         bin_of_frequency = np.searchsorted(
             self._bin_bounds(n)[1:-1], np.arange(n_frequencies), 'right'
         )
-
-        weight = np.full(n_frequencies, 2.0)
-        weight[0] = 1.0
-        if n % 2 == 0:
-            weight[-1] = 1.0
+        weight = rfft_folds(n, n_frequencies)
         phase = np.exp(2j * np.pi * np.outer(np.arange(n_frequencies), np.arange(n)) / n)
         # circulant: entry (a, s), (b, t) depends on s - t only
         kernel = jnp.einsum('f,fab,fd->abd', weight, per_bin[bin_of_frequency], phase).real / n

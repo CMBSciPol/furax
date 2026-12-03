@@ -54,10 +54,10 @@ class WeightingMode(Enum):
     """No weighting (identity matrix)."""
 
     DIAGONAL = 'diagonal'
-    """Diagonal weighting (white noise model)."""
+    """Diagonal weighting, from the white level of the noise model."""
 
     TOEPLITZ = 'toeplitz'
-    """Banded Toeplitz weighting ($1/f$ noise model)."""
+    """Banded Toeplitz weighting, from the PSD of the noise model."""
 
 
 class NoiseSource(Enum):

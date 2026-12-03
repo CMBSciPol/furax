@@ -34,7 +34,7 @@ from furax.mapmaking import (
     SampleRanges,
 )
 from furax.mapmaking.config import SotodlibConfig
-from furax.mapmaking.noise import AtmosphericNoiseModel, NoiseModel
+from furax.mapmaking.noise import OneOverFNoiseModel
 from furax.obs.landscapes import (
     AstropyWCSLandscape,
     HealpixLandscape,
@@ -489,24 +489,20 @@ class SOTODLibObservation(AbstractGroundObservation[AxisManager]):
             dtype=bool,
         )
 
-    def get_noise_model(self) -> None | NoiseModel:
-        """Load precomputed noise model from the data, if present. Otherwise, return None."""
+    def get_noise_model(self) -> None | OneOverFNoiseModel:
+        """The 1/f fit of each detector in the preprocessing, or `None` if it holds none."""
         try:
             fit = self._get_noise_fit_for_stoke('I')
         except ValueError:
             return None
-        return AtmosphericNoiseModel(*fit)
+        return OneOverFNoiseModel(*fit)
 
-    def get_demodulated_noise_model(self, stokes: ValidStokesLiteral = 'IQU') -> NoiseModel:
-        """Returns a single noise model covering every requested stream.
-
-        Each stream is fit independently (I/Q/U noise properties genuinely differ), so the
-        per-detector parameters carry a leading Stokes axis rather than being separate models.
-        """
+    def get_demodulated_noise_model(self, stokes: ValidStokesLiteral = 'IQU') -> OneOverFNoiseModel:
+        """The 1/f fit of each detector in each requested stream, from the preprocessing."""
         if stokes == 'IQUV':
             raise NotImplementedError
         fits = np.stack([self._get_noise_fit_for_stoke(s) for s in stokes], axis=1)
-        return AtmosphericNoiseModel(*fits)
+        return OneOverFNoiseModel(*fits)
 
     def _get_noise_fit_for_stoke(self, stoke: Literal['I', 'Q', 'U']) -> NDArray[np.floating]:
         """Returns the (sigma, alpha, fk, f0) fit rows for one stream, shape ``(4, dets)``."""

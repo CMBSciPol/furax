@@ -1,0 +1,126 @@
+"""White noise, uncorrelated in time and across channels."""
+
+from dataclasses import dataclass
+from typing import Self
+
+import jax
+import jax.numpy as jnp
+from jaxtyping import Array, ArrayLike, Bool, Float, Key, PyTree
+
+from furax.core import DiagonalOperator
+from furax.tree import normal_like
+
+from ..config import NoiseFitConfig
+from ._base import NoiseModel
+from .spectrum import variance_per_sample
+
+
+@jax.tree_util.register_dataclass
+@dataclass
+class WhiteNoiseModel(NoiseModel):
+    r"""A model of white (uncorrelated) noise.
+
+    The PSD of each channel is $S(f) = \sigma^2$.
+    """
+
+    sigma: Float[Array, '*channels']
+    """The white noise level per channel."""
+
+    @classmethod
+    def from_net(cls, net: Float[Array, '*channels']) -> Self:
+        """Alternative constructor that takes the NET of each channel instead of `sigma`."""
+        return cls(jnp.sqrt(2) * net)
+
+    @classmethod
+    def from_std(cls, std: Float[Array, '*channels'], sample_rate: Float[ArrayLike, '']) -> Self:
+        """Alternative constructor that takes the standard deviation per sample instead of `sigma`.
+
+        Args:
+            std: The standard deviation per sample of each channel.
+            sample_rate: The sample rate of the TOD, in Hz.
+        """
+        return cls(std * jnp.sqrt(2 / sample_rate))
+
+    def psd(self, f: Float[Array, ' a']) -> Float[Array, '... a']:
+        return jnp.broadcast_to(self.sigma[..., None] ** 2, (*self.sigma.shape, f.shape[-1]))
+
+    def covariance(
+        self, in_structure: PyTree[jax.ShapeDtypeStruct], sample_rate: Float[ArrayLike, '']
+    ) -> DiagonalOperator:
+        r"""The covariance $N$: the variance $\sigma^2 f_s / 2$ on every sample.
+
+        Args:
+            in_structure: The structure of the TOD.
+            sample_rate: The sample rate of the TOD, in Hz.
+        """
+        # one variance per channel, broadcast over the samples
+        return DiagonalOperator(self._variance(sample_rate)[..., None], in_structure=in_structure)
+
+    def inverse_covariance(
+        self, in_structure: PyTree[jax.ShapeDtypeStruct], sample_rate: Float[ArrayLike, '']
+    ) -> DiagonalOperator:
+        """The inverse covariance $N^{-1}$: the inverse variance, zero for a channel of zero `sigma`.
+
+        Args:
+            in_structure: The structure of the TOD.
+            sample_rate: The sample rate of the TOD, in Hz.
+        """
+        variance = self._variance(sample_rate)
+        inv_var = jnp.where(variance > 0, 1 / jnp.where(variance > 0, variance, 1), 0.0)
+        return DiagonalOperator(inv_var[..., None], in_structure=in_structure)
+
+    def draw(
+        self,
+        key: Key[Array, ''],
+        in_structure: PyTree[jax.ShapeDtypeStruct],
+        sample_rate: Float[ArrayLike, ''],
+    ) -> PyTree[Array]:
+        # no need for FFTs in the white noise case
+        std = self.std(sample_rate)[..., None]
+        return jax.tree.map(lambda x: std * x, normal_like(in_structure, key))
+
+    def white(self) -> Self:
+        return self
+
+    @classmethod
+    def fit(
+        cls,
+        f: Float[Array, ' freq'],
+        psd: Float[Array, '*channels freq'],
+        *,
+        keep: Bool[Array, ' freq'] | None = None,
+        config: NoiseFitConfig | None = None,
+    ) -> Self:
+        """The white level of each channel, from its PSD.
+
+        The level is the square root of the mean of the PSD over the kept frequencies above
+        `config.high_freq_nyquist` of the Nyquist frequency, the highest frequency of `f`.
+
+        Args:
+            f: The frequencies of the PSD, in Hz, as
+                [`padding_aware_welch`][furax.mapmaking.noise.padding_aware_welch] returns them.
+            psd: The PSD of each channel, the frequencies last.
+            keep: Whether each frequency enters the fit; `None` keeps them all.
+            config: Fit options.
+        """
+        config = config or NoiseFitConfig()
+        keep = jnp.ones(f.shape, dtype=bool) if keep is None else keep
+        threshold = f[-1] * config.high_freq_nyquist
+        flat = psd.reshape(-1, f.size)
+        sigma = jax.vmap(lambda p: _approximate_white_noise(f, p, keep, threshold))(flat)
+        return cls(sigma.reshape(psd.shape[:-1]))
+
+    def _variance(self, sample_rate: Float[ArrayLike, '']) -> Float[Array, '*channels']:
+        """The variance of each channel per sample, at `sample_rate`."""
+        return variance_per_sample(self.sigma**2, sample_rate)
+
+
+def _approximate_white_noise(
+    f: Float[Array, ' a'],
+    Pxx: Float[Array, ' a'],
+    mask: Bool[Array, ' a'],
+    high_f_threshold: Float[ArrayLike, ''],
+) -> Float[Array, '1']:
+    # Obtain an approximate level estimated from high-frequency > high_f_threshold
+    high_f_mask = jnp.logical_and(mask, f > high_f_threshold)
+    return jnp.sqrt(jnp.sum(jnp.where(high_f_mask, Pxx, 0)) / jnp.sum(high_f_mask))

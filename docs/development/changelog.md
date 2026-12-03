@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LowRankFourierOperator` takes modes shared by all frequency bins (#528)
 - The Furax logo, in the README and on the documentation home page (#542)
 - `furax.tree.partition` and `furax.tree.combine` split a pytree by a predicate on its leaves and merge the parts back; `furax.tree.is_array` tests for a JAX or NumPy array (#519)
+- `NoiseModel.draw` draws a noise realization, and `draw_stationary` a stationary one from any PSD (#531)
+- `NoiseModel.net` and `NoiseModel.std` give the NET and the standard deviation per sample of each channel (#531)
+- `WhiteNoiseModel.from_net`, `WhiteNoiseModel.from_std` and `OneOverFNoiseModel.from_net` build a model from its NET or its standard deviation per sample (#531)
+- `toeplitz_inverse_covariance` builds the banded Toeplitz inverse covariance of any noise model from its PSD (#531)
+- `SymmetricBandToeplitzOperator.banded_inverse` approximates the inverse of the operator with the same band (#531)
 
 ### Changed
 
@@ -97,6 +102,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the `boresight_quaternions` / `detector_quaternions` arguments of `PointingOperator.create` and `build_acquisition_operator` → `q_sky_bore` / `q_bore_det`, and of `ScreenSampler.from_wind` → `q_hor_bore` / `q_bore_det`
 - `AdditionOperator.as_matrix()` over an `Ensemble` traces the member once, whatever the ensemble size (#502)
 - `lift` keeps the arrays `f` passes through, `'segment'` and strided leaves included, also beside arrays it computes, and shares an array computed only from shared leaves, instead of copying them to every member (#500)
+- **Breaking:** the noise model API is renamed (#531):
+  - `AtmosphericNoiseModel` → `OneOverFNoiseModel`
+  - `NoiseModel.inverse_operator` → `toeplitz_inverse_covariance(model, ...)` and `operator` → its `banded_inverse`, or `inverse_covariance` and `covariance` on `WhiteNoiseModel`; all take the `sample_rate` of the TOD
+  - `NoiseModel.to_white_noise_model` → `white`
+  - `fit_psd_model`, `fit_white_noise_model` and `fit_atmospheric_psd_model` → `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit`, which fit a PSD from `padding_aware_welch` over the frequencies the caller keeps
+  - `NoiseModel.to_operator_fourier`, `to_array`, `l2_loss`, `log_psd` and `n_detectors` are removed
+  - `apodization_window` moves to `furax.mapmaking.noise.toeplitz`
 
 ### Fixed
 
@@ -118,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `as_matrix()` of `BlockRowOperator`, `BlockColumnOperator` and `BlockDiagonalOperator` over an `Ensemble` whose members take or return a pytree with several leaves no longer permutes the columns or rows (#495)
 - `as_matrix()` of `BlockRowOperator` over an `Ensemble` leaves out the padded members, and the block composites accept a sharded ensemble (#495)
 - `lift` accepts a sharded `StackedEnsemble` (#500)
+- The noise operators read `sigma` as the square root of the one-sided PSD, as the fits return it, instead of a standard deviation per sample (#531)
 
 ## [0.17.2] - 2026-10-30
 

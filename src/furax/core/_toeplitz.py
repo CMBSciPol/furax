@@ -10,6 +10,7 @@ import numpy as np
 from jax import lax
 from jax.typing import ArrayLike
 from jaxtyping import Array, Float, Inexact, PyTree
+from scipy.fft import next_fast_len
 
 from ._base import AbstractLinearOperator, symmetric
 
@@ -118,6 +119,45 @@ class SymmetricBandToeplitzOperator(AbstractLinearOperator):
         object.__setattr__(self, 'method', method)
         object.__setattr__(self, 'fft_size', fft_size)
         object.__setattr__(self, 'in_structure', in_structure)
+
+    def banded_inverse(
+        self, window: Float[Array, ' band'] | None = None
+    ) -> 'SymmetricBandToeplitzOperator':
+        r"""An approximation of the inverse of the operator, with the same band and method.
+
+        The inverse of a band Toeplitz matrix is not banded, so its band is approximated:
+
+        1. the lags of the inverse are the inverse Fourier transform of $1 / \hat{b}(f)$, with
+           $\hat{b}$ the spectrum of the band, as they are for an infinite Toeplitz matrix;
+        2. these lags are cut to the length of the band;
+        3. each kept lag is multiplied by `window`, to smooth the cut.
+
+        The approximation is good where $\hat{b}$ varies slowly, and poor where it spans a large
+        dynamic range: the inverse then correlates samples beyond the band, which the cut drops.
+
+        Args:
+            window: The weight of each lag of the band, the first one for the diagonal, to
+                apodize the cut. `None` cuts the band without apodization.
+
+        Examples:
+            >>> op = SymmetricBandToeplitzOperator(
+            ...     jnp.array([2.0, 0.5]), in_structure=jax.ShapeDtypeStruct((6,), jnp.float64)
+            ... )
+            >>> op.banded_inverse().band_values
+            Array([ 0.57735027, -0.15470054], dtype=float64)
+        """
+        n_lags = self.band_values.shape[-1]
+        # A circulant of this period holds the band, but its inverse wraps around: the lags past
+        # the band fold back into it. Four times the minimal period, 2 * n_lags - 1, keeps that
+        # folding negligible even for spectra spanning many decades.
+        kernel_size = next_fast_len(8 * n_lags)
+        spectrum = jnp.fft.hfft(self.band_values, n=kernel_size)[..., : kernel_size // 2 + 1]
+        band = jnp.fft.irfft(1 / spectrum, n=kernel_size)[..., :n_lags]
+        if window is not None:
+            band = band * window
+        return SymmetricBandToeplitzOperator(
+            band, in_structure=self.in_structure, method=self.method, fft_size=self.fft_size
+        )
 
     @staticmethod
     def _get_next_power_of_two(n: int) -> int:

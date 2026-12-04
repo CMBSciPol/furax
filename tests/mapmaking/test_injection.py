@@ -20,7 +20,6 @@ from furax.mapmaking.config import (
     InjectionMode,
     LandscapeConfig,
     MapMakingConfig,
-    NoiseFitConfig,
     NoiseSource,
     SolverConfig,
     SotodlibConfig,
@@ -43,7 +42,6 @@ def _config(injection: InjectionConfig | None = None) -> MapMakingConfig:
         weighting=WeightingConfig(
             mode=WeightingMode.DIAGONAL,
             source=NoiseSource.PRECOMPUTED,
-            fitting=NoiseFitConfig(nperseg=256),
         ),
         # keep every observed pixel so that the maps can be compared
         hits_cut=0.0,

@@ -35,7 +35,7 @@ from .noise import (
     NoiseModel,
     OneOverFNoiseModel,
     WhiteNoiseModel,
-    padding_aware_welch,
+    periodogram,
     toeplitz_inverse_covariance,
 )
 from .noise.toeplitz import apodization_window
@@ -123,7 +123,7 @@ class TileModel:
             over_gap_budget = ~over_flagged & (gaps.counts(kept, n_samples) > gaps.budget)
         valid_detectors = ~(over_flagged | over_gap_budget)[:, None]
         M = _mask_projector(mask, valid_detectors, tod_format=tod_format)
-        noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples)
+        noise_model, sample_rate = _noise_model(data, config, tod_format)
         white = noise_model.white().inverse_covariance(tod_format.structure, sample_rate)
         if config.weighting.diagonal_matrix:
             Ninv = white
@@ -263,11 +263,11 @@ def _noise_model(
     data: Any,
     config: MapMakingConfig,
     tod_format: TODFormat,
-    n_samples: Int[Array, ''] | int | None = None,
 ) -> tuple[PyTree[NoiseModel], Array]:
-    """The noise model and the sample rate of a tile.
+    """The noise model and the sample rate of a tile, given its fields.
 
-    The samples past the first `n_samples`, padding, are left out of a fit; all count without it.
+    A fitted model ignores the samples that pad the TOD, and fills the flagged ones (see
+    [`periodogram`][noise.periodogram]).
     """
     fs = _sample_rate(data[ReaderField.TIMESTAMPS])
     # One noise model covers every stream of a demodulated TOD: its per-detector parameters carry
@@ -281,24 +281,20 @@ def _noise_model(
         return WhiteNoiseModel.from_std(jnp.ones(lead, dtype=tod_format.dtype), fs), fs
     if config.weighting.source == NoiseSource.FIT:
         fit_config = config.weighting.fitting
-        noise_model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
         fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
 
-        nsamp = tod_format.n_samples
-        samples = tod_format.as_array(data[ReaderField.SAMPLE_DATA]).reshape(-1, nsamp)
-        sample_padding = 0 if n_samples is None else nsamp - n_samples
-        # the segments that hold a flagged sample are left out of the estimate, for every stream
-        valid = jnp.broadcast_to(_sample_mask(data, config), (*lead, nsamp)).reshape(-1, nsamp)
-        f, psd = padding_aware_welch(
+        shape = (*lead, tod_format.n_samples)
+        samples = tod_format.as_array(data[ReaderField.SAMPLE_DATA]).reshape(shape)
+        # the reader marks the padding invalid; the flags of a detector apply to its streams
+        spectrum = periodogram(
             samples,
-            sample_padding,
             fs=fs,
-            nperseg=fit_config.nperseg,
-            valid=valid,
+            valid=jnp.broadcast_to(data[ReaderField.VALID_SAMPLE_MASKS], shape),
+            fill_gaps=fit_config.fill_gaps,
         )
-        keep = _fit_frequencies(f, fs, fhwp, fit_config)
-        psd = psd.reshape(*lead, f.size)
-        noise_model = noise_model_class.fit(f, psd, keep=keep, config=fit_config)
+        keep = _fit_frequencies(spectrum.f, fs, fhwp, fit_config)
+        noise_model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
+        noise_model = noise_model_class.fit(spectrum, keep=keep, config=fit_config)
     else:
         fits = data[ReaderField.NOISE_MODEL_FITS]  # (*lead, 4), already a plain array
         noise_model = OneOverFNoiseModel(*jnp.moveaxis(fits, -1, 0))

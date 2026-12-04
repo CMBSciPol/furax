@@ -14,7 +14,7 @@ STRUCT = jax.ShapeDtypeStruct(SHAPE, jnp.float64)
 def test_one_over_f_operator_approximates_the_inverse_covariance():
     model = OneOverFNoiseModel(
         sigma=jnp.array([0.5, 1.0]),
-        alpha=jnp.array([-2.5, -2.0]),
+        alpha=jnp.array([2.5, 2.0]),
         fk=jnp.array([0.3, 0.5]),
         f0=jnp.array([0.01, 0.01]),
     )

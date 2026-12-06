@@ -402,7 +402,7 @@ def _toeplitz_config(
     cfg.weighting = replace(
         cfg.weighting, mode=WeightingMode.TOEPLITZ, source=source, correlation_length=64
     )
-    cfg.gaps = GapsConfig(treatment=GapTreatment.INNER_MASK)
+    cfg.gaps = GapsConfig(treatment=GapTreatment.MASK)
     cfg.solver = SolverConfig(rtol=1e-10, max_steps=1000)
     return cfg
 

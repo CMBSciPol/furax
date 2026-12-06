@@ -97,6 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - the `boresight_quaternions` / `detector_quaternions` arguments of `PointingOperator.create` and `build_acquisition_operator` → `q_sky_bore` / `q_bore_det`, and of `ScreenSampler.from_wind` → `q_hor_bore` / `q_bore_det`
 - `AdditionOperator.as_matrix()` over an `Ensemble` traces the member once, whatever the ensemble size (#502)
 - `lift` keeps the arrays `f` passes through, `'segment'` and strided leaves included, also beside arrays it computes, and shares an array computed only from shared leaves, instead of copying them to every member (#500)
+- **Breaking:** `GapsConfig.treatment` is `explicit` by default instead of `fill`, and the explicit treatment no longer requires `GapsConfig.max_flagged_fraction` (#550)
+- **Breaking:** `GapTreatment.INNER_MASK` (`inner_mask`) is renamed `GapTreatment.MASK` (`mask`) (#550)
 
 ### Fixed
 

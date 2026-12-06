@@ -176,7 +176,6 @@ def test_use_templates_follows_the_enabled_templates(templates: TemplatesConfig,
         ),
         (lambda: NestedConfig(inner_steps=-1), 'inner_steps'),
         (lambda: GapsConfig(max_flagged_fraction=0.0), 'max_flagged_fraction'),
-        (lambda: GapsConfig(treatment=GapTreatment.EXPLICIT), 'max_flagged_fraction'),
         (lambda: ExplicitGapsConfig(resolution=-1.0), 'resolution'),
     ],
     ids=[
@@ -194,7 +193,6 @@ def test_use_templates_follows_the_enabled_templates(templates: TemplatesConfig,
         'azimuth-two-alternatives',
         'inner_steps',
         'max_flagged_fraction',
-        'explicit-without-threshold',
         'resolution',
     ],
 )
@@ -223,11 +221,16 @@ def test_correlated_gap_treatments_reject_detector_tiles(treatment: GapTreatment
     MapMakingConfig(gaps=GapsConfig(treatment=treatment), detector_tile_size=16)
 
 
+def test_correlated_weight_works_with_the_defaults():
+    config = MapMakingConfig(weighting=WeightingConfig(mode=WeightingMode.TOEPLITZ))
+    assert config.gap_treatment == GapTreatment.EXPLICIT
+
+
 def test_correlated_weight_rejects_implicit_templates():
     options = {
         'weighting': WeightingConfig(mode=WeightingMode.TOEPLITZ),
         'detector_tile_size': 0,
-        'gaps': GapsConfig(treatment=GapTreatment.INNER_MASK),
+        'gaps': GapsConfig(treatment=GapTreatment.MASK),
     }
     with pytest.raises(ValueError, match='explicit=true for spline_drift'):
         MapMakingConfig(
@@ -241,10 +244,10 @@ def test_correlated_weight_rejects_implicit_templates():
 def test_correlated_weight_with_templates_rejects_gap_filling():
     options = {
         'weighting': WeightingConfig(mode=WeightingMode.TOEPLITZ),
-        'detector_tile_size': 0,  # gap treatments other than the inner mask need every detector
+        'detector_tile_size': 0,  # gap treatments other than the mask need every detector
         'templates': TemplatesConfig(hwp_synchronous=HWPSynchronousConfig(2, explicit=True)),
     }
-    with pytest.raises(ValueError, match='inner_mask, nested or explicit'):
+    with pytest.raises(ValueError, match='mask, nested or explicit'):
         MapMakingConfig(**options, gaps=GapsConfig(treatment=GapTreatment.FILL))
     MapMakingConfig(**options, gaps=GapsConfig(treatment=GapTreatment.NESTED))
 

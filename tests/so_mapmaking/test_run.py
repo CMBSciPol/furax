@@ -161,7 +161,7 @@ def test_run_resumes_a_solve_out_of_steps(tmp_path) -> None:
     solver = {'rtol': 1e-10, 'max_steps': 3, 'checkpoint_every': 2}
     config = {
         'weighting': {'mode': 'toeplitz'},
-        'gaps': {'treatment': 'inner_mask'},
+        'gaps': {'treatment': 'mask'},
         'solver': solver,
     }
     outdir = tmp_path / 'maps'

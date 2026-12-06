@@ -328,14 +328,12 @@ def _over_flagged(
     mask: Bool[Array, 'det samp'],
     n_detectors: Int[Array, ''] | int,
     n_samples: Int[Array, ''] | int,
-    max_flagged_fraction: float | None,
+    max_flagged_fraction: float,
 ) -> Bool[Array, ' det']:
     """The detectors with more than `max_flagged_fraction` of their samples flagged.
 
     Only the first `n_detectors` and `n_samples` are the observation's, those after them padding.
     """
-    if max_flagged_fraction is None:
-        return jnp.zeros(mask.shape[0], bool)
     flagged = jnp.sum(~mask & (jnp.arange(mask.shape[-1]) < n_samples), axis=-1)
     return (jnp.arange(mask.shape[0]) < n_detectors) & (flagged > max_flagged_fraction * n_samples)
 

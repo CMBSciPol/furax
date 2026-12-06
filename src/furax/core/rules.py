@@ -262,9 +262,9 @@ class AbstractCompositionRule(AbstractBinaryRule):
     def check(self, left: AbstractLinearOperator, right: AbstractLinearOperator) -> None:
         self._check_operands(left, right)
         # In addition to checking operands, handle the case of TransposeOperator
-        if self.left_operator_class is TransposeOperator and left.operator is not right:  # ty: ignore[unresolved-attribute]
+        if self.left_operator_class is TransposeOperator and left.operator is not right:  # ty: ignore[missing-attribute]
             raise NoReduction
-        if self.right_operator_class is TransposeOperator and right.operator is not left:  # ty: ignore[unresolved-attribute]
+        if self.right_operator_class is TransposeOperator and right.operator is not left:  # ty: ignore[missing-attribute]
             raise NoReduction
 
 
@@ -278,11 +278,11 @@ class InverseBinaryRule(AbstractCompositionRule):
         # operator_class is declared as optional in the base class, so ty cannot see that it is
         # set here and that its instances have an `operator` attribute.
         if isinstance(left, self.operator_class):  # ty: ignore[invalid-argument-type]
-            if left.operator is not right:  # ty: ignore[unresolved-attribute]
+            if left.operator is not right:  # ty: ignore[missing-attribute]
                 raise NoReduction
         else:
             assert isinstance(right, self.operator_class)  # ty: ignore[invalid-argument-type]
-            if right.operator is not left:  # ty: ignore[unresolved-attribute]
+            if right.operator is not left:  # ty: ignore[missing-attribute]
                 raise NoReduction
 
     def apply(

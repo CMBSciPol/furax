@@ -513,11 +513,12 @@ def _stream_groups[T](
         assert not isinstance(per_stream, dict)  # per-stream options need demodulation
         return {name: Template(basis(per_stream), tod_format)}
     streams = tod_format.stokes.lower()
+    groups: dict[str, T] = _per_stream_groups(per_stream, streams)
     return {
         name if group == streams else f'{name}_{group}': Template(
             basis(value), tod_format, streams=group
         )
-        for group, value in _per_stream_groups(per_stream, streams).items()
+        for group, value in groups.items()
     }
 
 

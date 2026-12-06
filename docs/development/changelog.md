@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LowRankFourierOperator` takes modes shared by all frequency bins (#528)
 - The Furax logo, in the README and on the documentation home page (#542)
 - `furax.tree.partition` and `furax.tree.combine` split a pytree by a predicate on its leaves and merge the parts back; `furax.tree.is_array` tests for a JAX or NumPy array (#519)
+- The documentation site publishes `llms.txt`, an index of its pages in Markdown for language models (#544)
 
 ### Changed
 
@@ -118,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `as_matrix()` of `BlockRowOperator`, `BlockColumnOperator` and `BlockDiagonalOperator` over an `Ensemble` whose members take or return a pytree with several leaves no longer permutes the columns or rows (#495)
 - `as_matrix()` of `BlockRowOperator` over an `Ensemble` leaves out the padded members, and the block composites accept a sharded ensemble (#495)
 - `lift` accepts a sharded `StackedEnsemble` (#500)
+- The canonical links and the sitemap of the documentation site point to the version being read (#544)
 
 ## [0.17.2] - 2026-10-30
 

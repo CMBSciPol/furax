@@ -96,6 +96,8 @@ weighted_data = weight_op(stokes_data)
 - **API Reference**: generated from the [`furax`](api/furax/index.md) source tree, one page per public module
 - **Development**: [Contributing](development/contributing.md),
   [Changelog](development/changelog.md)
+- **For language models**: [`llms.txt`](llms.txt) indexes a
+  Markdown version of these pages, to give to a coding assistant
 
 ## Citing Furax
 

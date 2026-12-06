@@ -2,15 +2,17 @@
 site_name = "Furax documentation"
 site_description = "A Framework for Unified and Robust data Analysis with JAX."
 site_author = "Furax contributors"
-site_url = "https://furax.readthedocs.io/en"
+# Replaced by the URL of the version being built on Read the Docs (docs/build.sh)
+site_url = "https://furax.readthedocs.io/en/latest/"
 copyright = "&copy; 2024-2026 Furax contributors"
 repo_url = "https://github.com/CMBSciPol/furax"
 repo_name = "CMBSciPol/furax"
 edit_uri = "edit/main/docs/"
 
-# Sources of the logo (docs/assets/furax_logo.svg), not part of the site
+# Sources of the logo (docs/assets/furax_logo.svg) and build helper, not part of the site
 exclude_docs = """
 /logo/
+/llmstxt_preprocess.py
 """
 
 # https://zensical.org/docs/setup/navigation/
@@ -51,6 +53,16 @@ extra_css = [
 modules = ["src/furax"]
 nav_section_title = "API reference"
 api_root_uri = "api"
+
+# Export the pages as Markdown for language models, indexed by llms.txt
+# https://llmstxt.org
+[project.plugins.llmstxt]
+preprocess = "docs/llmstxt_preprocess.py"
+
+[project.plugins.llmstxt.sections]
+"User Guide" = ["user-guide/*.md"]
+"Examples" = ["examples/*.md"]
+"API reference" = ["api/**/*.md"]
 
 [project.plugins.mkdocstrings.handlers.python]
 inventories = [

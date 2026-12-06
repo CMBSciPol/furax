@@ -593,7 +593,7 @@ class AbstractLazyObservation[T](ABC):
                 raise RuntimeError(msg)
             fields.append(ReaderField.SCANNING_INTERVALS)
         data = self.get_data(fields)
-        n_intervals = data.get_scanning_intervals().shape[0] if intervals else 0  # ty: ignore[unresolved-attribute]
+        n_intervals = data.get_scanning_intervals().shape[0] if intervals else 0  # ty: ignore[missing-attribute]
         shape = ObservationBufferShape(data.n_detectors, data.n_samples, n_intervals)
         return ObservationProbe(shape, data.sample_rate if sample_rate else None)
 

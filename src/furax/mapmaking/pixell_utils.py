@@ -52,7 +52,8 @@ def plot_ndmap(
         vmax = scale * np.max(np.abs(data))
         vmin = -vmax
 
-    wcs = data.wcs.wcs  # ty: ignore[unresolved-attribute]
+    assert data.wcs is not None
+    wcs = data.wcs.wcs
     # Note that the data has axes [Dec, RA], unlike the wcs object's [RA, Dec]
     ra = wcs.crval[0] + wcs.cdelt[0] * (np.arange(data.shape[1] + 1) - wcs.crpix[0] - 0.5)
     dec = wcs.crval[1] + wcs.cdelt[1] * (np.arange(data.shape[0] + 1) - wcs.crpix[1] - 0.5)

@@ -104,7 +104,7 @@ def _enable_preproc_context_cache() -> None:
             _PREPROC_CONTEXT_CACHE[key] = original(configs, context)
         return _PREPROC_CONTEXT_CACHE[key]
 
-    cached._furax_cached = True  # ty: ignore[unresolved-attribute]
+    cached._furax_cached = True  # ty: ignore[missing-attribute]
     # Relies on sotodlib calling get_preprocess_context by its module-global name (which
     # load_and_preprocess / multilayer_load_and_preprocess do): reassigning the module attribute
     # is what makes the cache take effect. A future sotodlib that imports it as a local alias, or

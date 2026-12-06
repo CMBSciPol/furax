@@ -120,8 +120,8 @@ class FGBusterInstrument(eqx.Module):
     def depth_conversion(self, unit: str = 'uK_CMB', dtype: DTypeLike = jnp.float32) -> Self:
         """Converts depths to a specified unit and dtype."""
         # Because we used @property, self.depth_i and self.frequency act like normal numpy arrays here!
-        depth_i = self.depth_i * u.arcmin * u.uK_CMB  # ty: ignore[unresolved-attribute]
-        depth_p = self.depth_p * u.arcmin * u.uK_CMB  # ty: ignore[unresolved-attribute]
+        depth_i = self.depth_i * u.arcmin * u.uK_CMB  # ty: ignore[missing-attribute]
+        depth_p = self.depth_p * u.arcmin * u.uK_CMB  # ty: ignore[missing-attribute]
 
         depth_i = depth_i.to(
             getattr(u, unit) * u.arcmin,

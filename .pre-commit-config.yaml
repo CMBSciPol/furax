@@ -3,14 +3,14 @@ default_language_version:
 
 repos:
 - repo: https://github.com/hadialqattan/pycln
-  rev: v2.6.0
+  rev: v2.6.1
   hooks:
   - id: pycln
     args:
     - --all
 
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.17.3
+  rev: v0.17.6
   hooks:
     - id: ruff-check
       name: ruff linting
@@ -27,12 +27,12 @@ repos:
   - id: check-merge-conflict
 
 - repo: https://github.com/kynan/nbstripout
-  rev: 0.8.1
+  rev: 0.9.2
   hooks:
   - id: nbstripout
 
 - repo: https://github.com/astral-sh/uv-pre-commit
-  rev: 0.13.6
+  rev: 0.13.10
   hooks:
   - id: uv-lock
 

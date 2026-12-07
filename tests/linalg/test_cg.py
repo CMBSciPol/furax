@@ -15,6 +15,7 @@ from furax import (
     DiagonalOperator,
     IdentityOperator,
     IndexOperator,
+    asoperator,
 )
 from furax.linalg import CGResult, cg
 from furax.tree import as_structure
@@ -79,6 +80,21 @@ class TestCGBasic:
         result_default = cg(A, b, max_steps=20)
         result_x0 = cg(A, b, x0, max_steps=20)
         assert_allclose(result_x0.solution, result_default.solution, rtol=1e-10)
+
+    @pytest.mark.parametrize('from_zero, expected', [(True, 3), (False, 4)])
+    def test_operator_is_applied_to_the_start_only_when_given(self, from_zero, expected):
+        calls = []
+        d = jnp.arange(1.0, 6.0)
+
+        def scale(x):
+            jax.debug.callback(lambda: calls.append(1))
+            return d * x
+
+        A = asoperator(scale, in_structure=as_structure(d))
+        x0 = None if from_zero else jnp.ones(5)
+        cg(A, jnp.ones(5), x0, max_steps=3, rtol=0.0, stabilise_every=0)
+        jax.effects_barrier()
+        assert len(calls) == expected
 
     def test_iterations_count_when_x0_is_solution(self):
         A, b, x_true = _diagonal_system(n=5)

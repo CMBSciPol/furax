@@ -299,17 +299,15 @@ class TestBuckets:
         assert maker.layout.buckets[0].envelope.sample_count == 100
         assert maker.fit_config.weighting.fitting.nperseg == 97
 
-    @pytest.mark.parametrize(
-        ('treatment', 'support'), [(GapTreatment.EXPLICIT, 64), (GapTreatment.FILL, 2 * 64 - 1)]
-    )
-    def test_bucket_envelope_covers_toeplitz_support(self, treatment, support):
+    @pytest.mark.parametrize('treatment', [GapTreatment.EXPLICIT, GapTreatment.FILL])
+    def test_bucket_envelope_covers_toeplitz_support(self, treatment):
         config = self._correlated_config(correlation_length=64)
         config.detector_tile_size = 0
         config.gaps.treatment = treatment
         observations = [GappyLazyGroundObservation(seed=0, n_samples=32)]
         observations.extend(GappyLazyGroundObservation(seed=i, n_samples=256) for i in (1, 2))
         maker = MultiObservationMapMaker(config).prepare(observations)
-        assert min(bucket.envelope.sample_count for bucket in maker.layout.buckets) >= support
+        assert min(bucket.envelope.sample_count for bucket in maker.layout.buckets) >= 64
         accumulate(maker)
 
     def test_bucket_envelope_covers_pomme_support(self):

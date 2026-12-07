@@ -111,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `fit_psd_model`, `fit_white_noise_model` and `fit_atmospheric_psd_model` → `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit`, which fit a PSD from `padding_aware_welch` over the frequencies the caller keeps
   - `NoiseModel.to_operator_fourier`, `to_array`, `l2_loss`, `log_psd` and `n_detectors` are removed
   - `apodization_window` moves to `furax.mapmaking.noise.toeplitz`
+- **Breaking:** `gap_fill` and `generate_noise_realization` no longer need the sample rate (#552)
 
 ### Fixed
 

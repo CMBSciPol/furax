@@ -234,7 +234,6 @@ def _filled(
         data[ReaderField.SAMPLE_DATA],
         model.W.weight,
         model.M,
-        rate=model.sample_rate,
         max_cg_steps=config.gaps.fill_options.max_steps,
         rtol=config.gaps.fill_options.rtol,
         preconditioner=preconditioner,

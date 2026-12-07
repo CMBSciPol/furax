@@ -299,12 +299,17 @@ class TestBuckets:
         assert maker.layout.buckets[0].envelope.sample_count == 100
         assert maker.fit_config.weighting.fitting.nperseg == 97
 
-    def test_bucket_envelope_covers_toeplitz_support(self):
+    @pytest.mark.parametrize(
+        ('treatment', 'support'), [(GapTreatment.EXPLICIT, 64), (GapTreatment.FILL, 2 * 64 - 1)]
+    )
+    def test_bucket_envelope_covers_toeplitz_support(self, treatment, support):
         config = self._correlated_config(correlation_length=64)
+        config.detector_tile_size = 0
+        config.gaps.treatment = treatment
         observations = [GappyLazyGroundObservation(seed=0, n_samples=32)]
         observations.extend(GappyLazyGroundObservation(seed=i, n_samples=256) for i in (1, 2))
         maker = MultiObservationMapMaker(config).prepare(observations)
-        assert min(bucket.envelope.sample_count for bucket in maker.layout.buckets) >= 2 * 64 - 1
+        assert min(bucket.envelope.sample_count for bucket in maker.layout.buckets) >= support
         accumulate(maker)
 
     def test_bucket_envelope_covers_pomme_support(self):
@@ -454,7 +459,7 @@ class TestGapTreatmentMapMaker:
             solver=SolverConfig(rtol=1e-6, atol=0, max_steps=30),
             landscape=LandscapeConfig(stokes='IQU', healpix=HealpixConfig(nside=8)),
             pointing=PointingConfig(on_the_fly=True, interpolation='nearest'),
-            detector_tile_size=0,  # the default gap filling works on whole observations
+            detector_tile_size=0,  # gap filling and nested gaps work on whole observations
         )
         cfg.gaps.treatment = treatment
         return cfg
@@ -521,6 +526,20 @@ class TestGapTreatmentMapMaker:
         assert maps[1].observations is not None
         assert maps[1].observations['over_gap_budget'].to_list() == [0, 0]
         assert eqx.tree_equal(maps[1].map, maps[0].map, rtol=1e-8, atol=1e-8)
+
+    def test_gap_budget_without_a_threshold_fits_any_flags(self):
+        """With `max_flagged_fraction` at 1, no detector is dropped, however many its flags."""
+        observations = [GapProbingLazyGroundObservation(seed=0, n_samples=1024)]
+        budgets = []
+        for probe, fraction in [(False, 1.0), (True, 1.0), (True, 0.5)]:
+            config = self._explicit_config(probe)
+            config.gaps.max_flagged_fraction = fraction
+            (splines,) = MultiObservationMapMaker(config).prepare(observations)._gap_splines
+            assert splines is not None
+            budgets.append(splines.budget)
+        assert budgets[0] == 1024
+        # the probed flags are below the threshold: it does not change the budget they need
+        assert budgets[1] == budgets[2] < 1024
 
     def test_explicit_gaps_need_the_probed_sample_rate(self):
         class RatelessObservation(GapProbingLazyGroundObservation):

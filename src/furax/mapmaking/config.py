@@ -71,24 +71,48 @@ class NoiseSource(Enum):
 
 
 class GapTreatment(Enum):
-    """How flagged samples enter the correlated-noise GLS weighting.
+    r"""How the flagged samples (the gaps) are treated in the noise weighting.
 
-    For diagonal weights all three coincide ($M W M = M W$ for mask $M$ and diagonal $W$);
-    the distinction only matters in the correlated regime.
+    The gaps carry no information on the sky, but a correlated $N^{-1}$ mixes them with the good
+    samples around them, so their content matters. The treatments differ in what they assume there,
+    with $M$ the mask of the good samples:
+
+    - `MASK` sets the gaps to zero, in the data and in the model of the sky: the weight is
+      $M N^{-1} M$. The map is unbiased, but has the minimum variance only if $N$ is diagonal: a
+      correlated weight takes the zeros for real samples. It is the cheapest treatment.
+    - `FILL` replaces the gaps of the data by a noise realization constrained by the good samples,
+      but still sets those of the model of the sky to zero. This mismatch biases the map: it loses
+      sky signal, mostly at large scales.
+    - `NESTED` gives the gaps no weight at all: the weight is $M (M N M)^{-1} M$, with the inverse
+      taken over the good samples. The map is unbiased and has the minimum variance, up to the
+      accuracy of an inner solve in each step of the solver, which makes the steps expensive.
+    - `EXPLICIT` models each gap by a spline, whose amplitudes are solved for with the map. The map
+      is unbiased, and tends to that of `NESTED` as the knots get closer. The steps are cheaper than
+      those of `NESTED`, but the solver may need more of them, and holds the amplitudes in memory.
+
+    Which one to choose:
+
+    - `EXPLICIT`, the default, suits most maps with correlated weights.
+      `ExplicitGapsConfig.resolution` trades the noise of the map against the number of amplitudes.
+    - `MASK` is meant for diagonal weights, where it is exact: they always use it, whatever
+      the treatment configured. Under a correlated weight, prefer another treatment.
+    - `NESTED` suits small runs, as a reference for the others. It needs
+      `MapMakingConfig.detector_tile_size = 0`.
+    - `FILL` is not recommended when the sky signal matters. It also needs
+      `MapMakingConfig.detector_tile_size = 0`, and does not support templates.
     """
 
-    INNER_MASK = 'inner_mask'
-    """$W = M N^{-1} M$ (unbiased but suboptimal; cheap)."""
+    MASK = 'mask'
+    """Set the gaps to zero: exact for diagonal weights, suboptimal for correlated ones."""
 
     FILL = 'fill'
-    """Gap-fill the RHS with a constrained noise realization (single-realization use)."""
+    """Fill the gaps of the data with a constrained noise realization: loses sky signal."""
 
     NESTED = 'nested'
-    """$W = M (M N M)^{-1} M$ (unbiased and minimum-variance)."""
+    """Weight the good samples alone: unbiased and minimum-variance, but expensive."""
 
     EXPLICIT = 'explicit'
-    """Model each gap by a spline whose amplitudes are solved for with the map (unbiased, and
-    minimum-variance with `ExplicitGapsConfig.resolution = 0`)."""
+    """Solve for a spline in each gap with the map: unbiased and close to minimum-variance."""
 
 
 @dataclass
@@ -888,12 +912,12 @@ class ExplicitGapsConfig:
     """
 
     probe: bool = True
-    """Size the amplitudes of the gaps from the good ranges the observations report before they
-    are read, when every observation of a bucket does (see
-    [`ObservationProbe.good_ranges`][furax.mapmaking.ObservationProbe]).
+    """Size the gap amplitudes from the flags in the metadata of the observations, when available.
 
-    Otherwise, they are sized for any flags within `GapsConfig.max_flagged_fraction`: about that
-    fraction of the samples of each detector.
+    This saves memory and does not change the map, unless the metadata misses some flags: a detector
+    with more gaps than expected is dropped, and reported in the `over_gap_budget` column of the
+    detectors table. If so, set it to `False` to size the amplitudes for any flags within
+    `GapsConfig.max_flagged_fraction`.
     """
 
     def __post_init__(self) -> None:
@@ -905,11 +929,20 @@ class ExplicitGapsConfig:
 class GapsConfig:
     """Configuration options related to the treatment of gaps.
 
+    Detectors with more than `max_flagged_fraction` of their samples flagged are dropped, under any
+    `treatment`: they contribute nothing, and are reported in the `over_flagged` column of the
+    detectors table. The fraction is over the samples of the observation, not those padding it to
+    the length of its bucket. The default, 1, keeps every detector.
+
+    Under the `explicit` treatment, `max_flagged_fraction` also bounds the number of amplitudes of
+    the gaps of a detector. Lower it to save memory when a few detectors are mostly flagged, or when
+    the amplitudes are not sized from the good ranges (see `ExplicitGapsConfig.probe`).
+
     Examples:
-        Cheap, suboptimal inner-mask weighting (default correlated-noise fallback)
+        Cheap masking of the gaps, suboptimal with correlated weights
 
             gaps:
-                treatment: inner_mask
+                treatment: mask
 
         Gap-fill the RHS with a constrained noise realization
 
@@ -925,8 +958,8 @@ class GapsConfig:
                 nested:
                     inner_steps: 20
 
-        Gaps modelled by splines solved for with the map, dropping the detectors more than half
-        flagged
+        Gaps modelled by splines solved for with the map (the default), dropping the detectors more
+        than half flagged
 
             gaps:
                 treatment: explicit
@@ -935,7 +968,7 @@ class GapsConfig:
                     resolution: 1.0
     """
 
-    treatment: GapTreatment = GapTreatment.FILL
+    treatment: GapTreatment = GapTreatment.EXPLICIT
     """How flagged samples enter the weighting."""
 
     fill_options: GapFillingConfig = field(default_factory=GapFillingConfig)
@@ -947,22 +980,13 @@ class GapsConfig:
     explicit: ExplicitGapsConfig = field(default_factory=ExplicitGapsConfig)
     """Spline options (when `treatment` is `EXPLICIT`)."""
 
-    max_flagged_fraction: float | None = None
-    """Drop the detectors with more than this fraction of their samples flagged; `None` keeps
-    every detector.
-
-    A detector dropped contributes nothing, under any `treatment`, and is reported in the
-    `over_flagged` column of the detectors table. The fraction is over the samples of its
-    observation, not those padding it to the length of its bucket. The `explicit` treatment
-    requires it: it bounds the number of amplitudes of the gaps of a detector.
-    """
+    max_flagged_fraction: float = 1.0
+    """Drop the detectors with more than this fraction of their samples flagged."""
 
     def __post_init__(self) -> None:
         fraction = self.max_flagged_fraction
-        if fraction is not None and not 0 < fraction <= 1:
+        if not 0 < fraction <= 1:
             raise ValueError(f"'max_flagged_fraction' must be in (0, 1], got {fraction}")
-        if self.treatment == GapTreatment.EXPLICIT and fraction is None:
-            raise ValueError("the explicit gap treatment requires 'max_flagged_fraction'")
 
 
 @dataclass
@@ -1218,7 +1242,7 @@ class MapMakingConfig:
         if self.use_templates and not self.binned and self.gaps.treatment == GapTreatment.FILL:
             # gap filling bypasses the template path
             raise ValueError(
-                'Templates with correlated weighting require gaps.treatment=inner_mask, nested '
+                'Templates with correlated weighting require gaps.treatment=mask, nested '
                 'or explicit.'
             )
         if self.templates is not None and not self.binned:
@@ -1318,11 +1342,11 @@ class MapMakingConfig:
 
     @property
     def gap_treatment(self) -> GapTreatment:
-        """The treatment the gaps get: `gaps.treatment`, or the inner mask under a diagonal weight.
+        """The treatment the gaps get: `gaps.treatment`, or the mask under a diagonal weight.
 
         Under a diagonal weight, the samples do not couple: masking the gaps is all they need.
         """
-        return GapTreatment.INNER_MASK if self.binned else self.gaps.treatment
+        return GapTreatment.MASK if self.binned else self.gaps.treatment
 
     @property
     def demodulated(self) -> bool:

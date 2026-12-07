@@ -71,7 +71,6 @@ class TestSampleMask:
 @pytest.mark.parametrize(
     ('max_flagged_fraction', 'expected'),
     [
-        (None, [False, False, False, False]),
         (0.5, [False, False, True, False]),
         (1.0, [False, False, False, False]),
     ],

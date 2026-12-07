@@ -505,7 +505,6 @@ class MapMakingRun[T]:
         if not self._explicit_gaps:
             return [None] * len(self.layout.buckets)
         gaps = self.config.gaps
-        assert gaps.max_flagged_fraction is not None  # required by GapsConfig
         probes = self._catalog.probes
         shapes = self._probe_shapes
         models: list[GapSplines | None] = []
@@ -613,7 +612,6 @@ class MapMakingRun[T]:
             gaps = self.config.gaps
             spacing = knot_spacing(gaps.explicit.resolution, probe.sample_rate)
             if gaps.explicit.probe and probe.good_ranges is not None:
-                assert gaps.max_flagged_fraction is not None  # required by explicit gaps
                 count = max_gap_amplitudes(probe.good_ranges, spacing, gaps.max_flagged_fraction)
         return ProbeRecord(probe.shape, spacing, count)
 

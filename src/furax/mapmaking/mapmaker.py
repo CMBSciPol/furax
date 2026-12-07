@@ -570,11 +570,7 @@ class MapMakingRun[T]:
         """Smallest sample envelope accepted by the configured TOD operators."""
         minimum = self.config.pomme_tau if self.config.pomme_tau is not None else 1
         if self.config.weighting.mode == WeightingMode.TOEPLITZ:
-            correlation_length = self.config.weighting.correlation_length
-            if self.config.gaps.treatment == GapTreatment.FILL:
-                # The constrained realization embeds the symmetric band in a circulant kernel.
-                correlation_length = 2 * correlation_length - 1
-            minimum = max(minimum, correlation_length)
+            minimum = max(minimum, self.config.weighting.correlation_length)
         return minimum
 
     @cached_property

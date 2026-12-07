@@ -193,22 +193,14 @@ def _draw_block(
     metadata: HashedObservationMetadata | None = None,
     *,
     inverse: bool = False,
-) -> Float[Array, ' *shape']:
+) -> PyTree[Float[Array, ' *shape']]:
     """Draw a noise realization for a single-leaf covariance (see [`generate_noise_realization`][])."""
-    structure = cov.in_structure
-
-    # Split random key
-    num = structure.shape[:-1]
-    subkeys = jax.random.split(key, num) if metadata is None else metadata.split_key(key)
-    if subkeys.shape != num:
-        msg = (
-            'Splitting key using provided metadata resulted in a wrong shape.'
-            f'Expected {num}, got {subkeys.shape}.'
-        )
-        raise RuntimeError(msg)
+    # The structure is a single array, possibly wrapped in a pytree (e.g. a Stokes TOD)
+    (leaf,), treedef = jax.tree.flatten(cov.in_structure)
+    subkeys = _channel_keys(key, leaf.shape[:-1], metadata)
 
     # Get the PSD values from the covariance matrix
-    n = structure.shape[-1]
+    n = leaf.shape[-1]
     if isinstance(cov, FourierOperator):
         fft_size = cov.fft_size
         psd = cov.get_kernel()
@@ -255,4 +247,23 @@ def _draw_block(
         xi = tdata[offset : offset + n]
         return xi - jnp.mean(xi)
 
-    return _draw(subkeys, psd)
+    return jax.tree.unflatten(treedef, [_draw(subkeys, psd)])
+
+
+def _channel_keys(
+    key: Key[Array, ''], shape: tuple[int, ...], metadata: HashedObservationMetadata | None
+) -> Key[Array, '...']:
+    """Split a key between channels of the given shape, `(*streams, *detectors)` with metadata."""
+    if metadata is None:
+        return jax.random.split(key, shape)
+    streams = shape[: len(shape) - metadata.detector_uids.ndim]
+    if streams:
+        key = jax.random.split(key, streams)  # one key per stream
+    keys = metadata.split_key(key)
+    if keys.shape != shape:
+        msg = (
+            'Splitting key using provided metadata resulted in a wrong shape. '
+            f'Expected {shape}, got {keys.shape}.'
+        )
+        raise RuntimeError(msg)
+    return keys

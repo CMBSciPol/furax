@@ -9,6 +9,7 @@ from furax.core import BlockDiagonalOperator
 from furax.mapmaking import gap_fill
 from furax.mapmaking._observation import HashedObservationMetadata
 from furax.mapmaking.gap_filling import _folded_psd, _get_kernel, generate_noise_realization
+from furax.obs.stokes import StokesIQU
 
 
 @pytest.mark.parametrize(
@@ -41,6 +42,14 @@ def test_generate_realization_shape(shape: tuple[int, ...]):
     assert generate_noise_realization(jax.random.key(0), cov, 1.0).shape == shape
 
 
+def _metadata(detector_uids, uid=1) -> HashedObservationMetadata:
+    return HashedObservationMetadata(
+        uid=jnp.uint32(uid),
+        telescope_uid=jnp.uint32(2),
+        detector_uids=jnp.asarray(detector_uids, jnp.uint32),
+    )
+
+
 def test_generate_realization_with_metadata():
     # the metadata is a pytree of array leaves, folded into the random key under tracing: it
     # need not be hashable, and it tells the realizations of different observations apart
@@ -49,11 +58,7 @@ def test_generate_realization_with_metadata():
     cov = SymmetricBandToeplitzOperator(jnp.array([1.0]), in_structure=structure)
 
     def realization(uid):
-        metadata = HashedObservationMetadata(
-            uid=jnp.uint32(uid),
-            telescope_uid=jnp.uint32(2),
-            detector_uids=jnp.arange(ndet, dtype=jnp.uint32),
-        )
+        metadata = _metadata(jnp.arange(ndet), uid)
         return generate_noise_realization(jax.random.key(0), cov, 1.0, metadata=metadata)
 
     first = realization(1)
@@ -168,3 +173,43 @@ def test_gap_fill_pytree_tod():
         bad = ~boolean[leaf]
         assert jnp.any(bad)
         assert_allclose(weighted_residual[leaf][bad], 0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize('batch', [(), (3,)])
+@pytest.mark.parametrize('det_shape', [(), (2,), (2, 2)])
+def test_split_key_folds_the_uids_of_each_detector(batch, det_shape):
+    uids = np.arange(5, 5 + np.prod(det_shape, dtype=int)).reshape(det_shape)
+    key = jax.random.key(0)
+    keys = jax.random.split(key, batch) if batch else key
+    actual = _metadata(uids).split_key(keys)
+    assert actual.shape == (*batch, *det_shape)
+    for b in np.ndindex(batch):
+        for d in np.ndindex(det_shape):
+            expected = keys[b]
+            for uid in (1, 2, int(uids[d])):
+                expected = jax.random.fold_in(expected, uid)
+            assert actual[(*b, *d)] == expected
+
+
+def test_generate_realization_with_several_detector_axes():
+    # the detectors are told apart by their uids, however they are laid out
+    def realization(det_shape):
+        structure = jax.ShapeDtypeStruct((*det_shape, 100), float)
+        cov = SymmetricBandToeplitzOperator(jnp.array([1.0]), in_structure=structure)
+        metadata = _metadata(jnp.arange(4).reshape(det_shape))
+        return generate_noise_realization(jax.random.key(0), cov, 1.0, metadata)
+
+    assert_array_equal(realization((2, 2)).reshape(4, 100), realization((4,)))
+
+
+@pytest.mark.parametrize('with_metadata', [False, True])
+def test_noise_realization_is_independent_between_streams(with_metadata):
+    n = 2**14
+    structure = StokesIQU.structure_for((2, n), jnp.float64)
+    bands = jnp.broadcast_to(jnp.array([2.0, -0.5]), (3, 2, 2))
+    ninv = SymmetricBandToeplitzOperator(bands, in_structure=structure)
+    metadata = _metadata([5, 6]) if with_metadata else None
+    xi = generate_noise_realization(jax.random.key(0), ninv, 10.0, metadata, inverse=True)
+    assert isinstance(xi, StokesIQU)
+    correlation = jnp.corrcoef(xi.data.reshape(6, n))
+    assert_allclose(correlation, jnp.eye(6), atol=0.1)

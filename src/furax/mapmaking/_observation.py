@@ -18,6 +18,7 @@ from jaxtyping import Array, Bool, Float, Int, Key, UInt32
 from numpy.typing import NDArray
 from scipy.fft import next_fast_len
 
+from furax import tree
 from furax.obs.coords import quat_to_lonlat
 from furax.obs.landscapes import ProjectionType, StokesLandscape
 from furax.obs.stokes import (
@@ -89,19 +90,25 @@ class HashedObservationMetadata:
 
     @classmethod
     def structure_for(cls, n_dets: int) -> Self:
-        return cls(
-            uid=jax.ShapeDtypeStruct((), dtype=np.uint32),  # ty: ignore[invalid-argument-type]
-            telescope_uid=jax.ShapeDtypeStruct(  # ty: ignore[invalid-argument-type]
-                (), dtype=np.uint32
-            ),
-            detector_uids=jax.ShapeDtypeStruct(  # ty: ignore[invalid-argument-type]
-                (n_dets,), dtype=np.uint32
-            ),
+        zeros = cls(
+            uid=np.zeros((), np.uint32),
+            telescope_uid=np.zeros((), np.uint32),
+            detector_uids=np.zeros(n_dets, np.uint32),
         )
+        return tree.as_structure(zeros)
 
-    def split_key(self, key: Key[Array, '']) -> Key[Array, '*#dets']:
+    def split_key(self, key: Key[Array, '*batch']) -> Key[Array, '*batch_and_dets']:
+        """Derive one key per detector from each of the given keys.
+
+        Args:
+            key: A random key, or a batch of them.
+
+        Returns:
+            The keys, with the axes of `detector_uids` after those of the batch.
+        """
         fold = jnp.vectorize(jax.random.fold_in, signature='(),()->()')
-        return fold(fold(fold(key, self.uid), self.telescope_uid), self.detector_uids)
+        key = fold(fold(key, self.uid), self.telescope_uid)
+        return fold(key.reshape(*key.shape, *(1,) * self.detector_uids.ndim), self.detector_uids)
 
 
 def _names_to_uids(names: str | list[str] | np.ndarray) -> UInt32[np.ndarray, ...]:

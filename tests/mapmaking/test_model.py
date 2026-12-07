@@ -5,8 +5,8 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from furax.mapmaking import ReaderField
 from furax.mapmaking._model import (
+    _fit_frequencies,
     _noise_model,
-    _noise_operator,
     _over_flagged,
     _sample_mask,
     restrict_streams,
@@ -16,6 +16,7 @@ from furax.mapmaking.config import (
     HealpixConfig,
     LandscapeConfig,
     MapMakingConfig,
+    NoiseFitConfig,
     WeightingConfig,
     WeightingMode,
 )
@@ -103,16 +104,17 @@ class TestIdentityNoise:
         # one noise model covers every stream of a demodulated TOD, with a leading stream axis
         tod_format = TODFormat((4, 200), jnp.float64, stokes=stokes)
         data = {'timestamps': jnp.linspace(0, 1, 200)}
-        noise_model, _ = _noise_model(data, identity_config, tod_format)
+        noise_model, fs = _noise_model(data, identity_config, tod_format)
         assert isinstance(noise_model, WhiteNoiseModel)
-        assert_allclose(noise_model.sigma, jnp.ones(shape))
+        # a unit variance per sample: the one-sided PSD sigma² spreads over fs / 2
+        assert_allclose(noise_model.sigma**2 * fs / 2, jnp.ones(shape))
         assert noise_model.sigma.dtype == tod_format.dtype
 
-    def test_noise_operator_acts_as_identity(self, identity_config, tod_format):
+    def test_identity_noise_model_acts_as_identity(self, identity_config, tod_format):
         data = {'timestamps': jnp.linspace(0, 1, 200)}
         noise_model, fs = _noise_model(data, identity_config, tod_format)
-        inv_op = _noise_operator(noise_model, tod_format, fs, 100, inverse=True)
-        fwd_op = _noise_operator(noise_model, tod_format, fs, 100, inverse=False)
+        inv_op = noise_model.inverse_covariance(tod_format.structure, fs)
+        fwd_op = noise_model.covariance(tod_format.structure, fs)
         x = jax.random.normal(jax.random.key(1), (4, 200))
         assert_allclose(inv_op(x), x, rtol=1e-12)
         assert_allclose(fwd_op(x), x, rtol=1e-12)
@@ -135,3 +137,22 @@ def test_restrict_streams_keeps_the_streams_of_the_map():
 def _pomme_config(tau: int) -> MapMakingConfig:
     landscape = LandscapeConfig(stokes='QU', healpix=HealpixConfig())
     return MapMakingConfig(pomme_tau=tau, landscape=landscape)
+
+
+@pytest.mark.parametrize(
+    ('options', 'excluded'),
+    [
+        ({'mask_hwp_harmonics': False}, [0.0]),  # the range: [1e-8 Nyquist, Nyquist)
+        ({}, [0.0, 1.0, 2.0, 4.0]),  # 1, 2 and 4 times the HWP frequency
+        (
+            {'mask_hwp_harmonics': False, 'mask_ptc_harmonics': True, 'ptc_freq': 1.5},
+            [0.0, 1.5, 3.0],
+        ),
+        ({'mask_hwp_harmonics': False, 'max_freq_nyquist': 0.8}, [0.0, 4.0, 4.5]),
+    ],
+)
+def test_fit_frequencies_leave_out_the_range_and_harmonics(options, excluded):
+    f = jnp.arange(0.0, 5.0, 0.5)  # sample rate 10 Hz
+    hwp_frequency = jnp.array(-1.0)  # its sign is the direction of rotation
+    keep = _fit_frequencies(f, jnp.array(10.0), hwp_frequency, NoiseFitConfig(**options))
+    assert_array_equal(f[~keep], excluded)

@@ -1,0 +1,48 @@
+import jax
+import jax.numpy as jnp
+import pytest
+from numpy.testing import assert_allclose, assert_array_equal
+
+from furax.mapmaking.noise import WhiteNoiseModel, padding_aware_welch
+
+
+class TestWhiteNoiseModel:
+    def test_psd_is_sigma_squared(self):
+        model = WhiteNoiseModel(sigma=jnp.array([1.5, 2.0]))
+        assert_array_equal(model.psd(jnp.array([0.1, 1.0, 5.0])), [[2.25] * 3, [4.0] * 3])
+        assert model.white() is model
+
+    def test_covariance_is_the_variance_per_sample(self):
+        # a one-sided PSD sigma² spreads over the 5 Hz up to Nyquist: a variance 5 sigma² per sample
+        model = WhiteNoiseModel(sigma=jnp.array([0.0, 1.0, 2.0]))
+        variance = jnp.array([0.0, 5.0, 20.0])
+        struct = jax.ShapeDtypeStruct((3, 4), jnp.float64)
+        x = jax.random.normal(jax.random.key(0), struct.shape)
+        assert_allclose(model.covariance(struct, 10.0)(x), variance[:, None] * x)
+        # zero for a channel without noise
+        inverse = jnp.array([0.0, 1 / 5, 1 / 20])
+        assert_allclose(model.inverse_covariance(struct, 10.0)(x), inverse[:, None] * x)
+        assert_allclose(model.std(10.0), jnp.sqrt(variance))
+        assert_allclose(model.net**2 * 10.0, variance)
+
+    def test_from_std_and_from_net(self):
+        model = WhiteNoiseModel(sigma=jnp.array([1.0, 2.0]))
+        assert_allclose(WhiteNoiseModel.from_std(model.std(10.0), 10.0).sigma, model.sigma)
+        assert_allclose(WhiteNoiseModel.from_net(model.net).sigma, model.sigma)
+
+
+@pytest.mark.parametrize('lead', [(3,), (2, 3)], ids=['modulated', 'demodulated'])
+def test_fit_recovers_sigma_from_a_draw(lead):
+    sigma = jnp.linspace(1.0, 2.0, 3) * jnp.ones(lead)
+    structure = jax.ShapeDtypeStruct((*lead, 2**14), jnp.float64)
+    samples = WhiteNoiseModel(sigma).draw(jax.random.key(0), structure, 10.0)
+    f, psd = padding_aware_welch(samples, 0, fs=jnp.array(10.0), nperseg=2048)
+    model = WhiteNoiseModel.fit(f, psd)
+    assert_allclose(model.sigma, sigma, rtol=0.02)
+
+
+def test_fit_leaves_out_the_frequencies_not_kept():
+    f = jnp.linspace(0.0, 5.0, 101)
+    psd = jnp.where((f > 2.0) & (f < 3.0), 100.0, 4.0)[None]  # a line on a white level of 2
+    keep = (f <= 2.0) | (f >= 3.0)
+    assert_allclose(WhiteNoiseModel.fit(f, psd, keep=keep).sigma, [2.0])

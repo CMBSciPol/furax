@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import typing
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any, Self
@@ -17,7 +16,7 @@ from toast.observation import default_values as defaults
 from toast.ops.load_hdf5 import LoadHDF5
 
 from furax.mapmaking import AbstractGroundObservation, FileBackedLazyObservation, ReaderField
-from furax.mapmaking.noise import AtmosphericNoiseModel, NoiseModel
+from furax.mapmaking.noise import OneOverFNoiseModel
 from furax.obs.coords import polarization_angle
 from furax.obs.landscapes import (
     AstropyWCSLandscape,
@@ -322,9 +321,8 @@ class ToastObservation(AbstractGroundObservation[toast.Data]):
         pixels = jnp.array(self.data.detdata[self._pixels][self.detectors, :])
         return jnp.atleast_2d(pixels)
 
-    @typing.no_type_check
-    def get_noise_model(self) -> None | NoiseModel:
-        """Load noise model from the focalplane data, if present. Otherwise, return None."""
+    def get_noise_model(self) -> None | OneOverFNoiseModel:
+        """The 1/f model of each detector from the focalplane data, or `None` if it holds none."""
         noise_keys = ['psd_fmin', 'psd_fknee', 'psd_alpha', 'psd_net']
         fp_data = self.data.telescope.focalplane.detector_data
         for key in noise_keys:
@@ -333,13 +331,12 @@ class ToastObservation(AbstractGroundObservation[toast.Data]):
                 return None
 
         idets = np.argwhere(np.array(self.detectors)[:, None] == fp_data['name'][None, :])[:, 1]
-        noise_model = AtmosphericNoiseModel(
-            sigma=jnp.array(fp_data['psd_net'][idets].to(u.K * u.s**0.5).value),
+        return OneOverFNoiseModel.from_net(
+            net=jnp.array(fp_data['psd_net'][idets].to(u.K * u.s**0.5).value),
             alpha=jnp.array(-fp_data['psd_alpha'][idets].value),  # Note toast's sign convention
             fk=jnp.array(fp_data['psd_fknee'][idets].to(u.Hz).value),
             f0=jnp.array(fp_data['psd_fmin'][idets].to(u.Hz).value),
         )
-        return noise_model
 
     def get_q_sky_bore(self) -> Float[np.ndarray, 'samp 4']:
         if self._boresight not in self.data.shared:

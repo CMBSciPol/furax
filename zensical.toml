@@ -58,6 +58,7 @@ inventories = [
     "https://numpy.org/doc/stable/objects.inv",
     "https://jax.readthedocs.io/en/latest/objects.inv",
     "https://healpy.readthedocs.io/en/latest/objects.inv",
+    "https://docs.scipy.org/doc/scipy/objects.inv",
 ]
 paths = ["src"]
 

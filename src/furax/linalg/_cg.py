@@ -310,9 +310,6 @@ def _cg_loop(
     truncate = negative_curvature == 'truncate'
     check_curvature = negative_curvature == 'error'
 
-    if x0 is None:
-        x0 = tree.zeros_like(b)
-
     has_scale = atol > 0 or rtol > 0
     norm_b = tree.norm(b)
     abs_tol = atol + rtol * norm_b
@@ -326,8 +323,11 @@ def _cg_loop(
     def _cheap_r(r: PyTree, alpha: Array, Ap: PyTree) -> PyTree:
         return tree.sub(r, tree.mul(alpha, Ap))
 
-    # Initial residual r = b - A @ x0
-    r = _stable_r(x0)
+    # Initial residual r = b - A @ x0, which is b when starting from zero
+    if x0 is None:
+        x0, r = tree.zeros_like(b), b
+    else:
+        r = _stable_r(x0)
 
     # Apply preconditioner: z = M r
     M = preconditioner or (lambda _: _)

@@ -135,6 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lift` accepts a sharded `StackedEnsemble` (#500)
 - The gap filling of a demodulated TOD draws independent noise for each stream (#548)
 - The noise operators read `sigma` as the square root of the one-sided PSD, as the fits return it, instead of a standard deviation per sample (#531)
+- `MaskOperator.from_boolean_mask` broadcasts a mask whose last axis has size 1, instead of masking all but the first sample (#557)
 
 ## [0.17.2] - 2026-10-30
 

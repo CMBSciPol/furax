@@ -519,13 +519,12 @@ class SOTODLibObservation(AbstractGroundObservation[AxisManager]):
         fit = getattr(preproc, attr)
         # sotodlib fit's columns: (w, fknee, alpha), with
         # psd = wn**2 * (1 + (fknee / f) ** alpha)
-        # Note the difference in the sign of alpha
         expected = ['white_noise', 'fknee', 'alpha']
         actual = list(fit.noise_model_coeffs.vals)
         if actual != expected:
             raise ValueError(f'Unexpected noise model coefficients: {actual}, expected {expected}')
         sigma = np.asarray(fit.fit[:, 0])
-        alpha = np.asarray(-fit.fit[:, 2])
+        alpha = np.asarray(fit.fit[:, 2])
         fk = np.asarray(fit.fit[:, 1])
         f0 = 1e-5 * np.ones_like(fk)
         return np.stack([sigma, alpha, fk, f0], axis=0)

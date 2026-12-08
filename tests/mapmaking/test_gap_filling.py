@@ -5,8 +5,8 @@ import pytest
 import scipy.linalg
 from numpy.testing import assert_allclose, assert_array_equal
 
-from furax import MaskOperator, SymmetricBandToeplitzOperator
-from furax.mapmaking import gap_fill
+from furax import FourierOperator, MaskOperator, SymmetricBandToeplitzOperator
+from furax.mapmaking import fill_gaps_constrained, interpolate_gaps
 from furax.mapmaking._observation import HashedObservationMetadata
 from furax.mapmaking.gap_filling import generate_noise_realization
 from furax.mapmaking.noise import WhiteNoiseModel, toeplitz_inverse_covariance
@@ -98,11 +98,25 @@ def dummy_mask_op(dummy_x, dummy_mask):
 
 @pytest.mark.parametrize('do_jit', [False, True])
 def test_valid_samples_and_no_nans(do_jit, dummy_x, dummy_ninv, dummy_mask_op):
-    func = jax.jit(gap_fill) if do_jit else gap_fill
+    func = jax.jit(fill_gaps_constrained) if do_jit else fill_gaps_constrained
     y = func(jax.random.key(1234), dummy_x, dummy_ninv, dummy_mask_op)
     good = dummy_mask_op.to_boolean_mask()
     assert_array_equal(y[good], dummy_x[good])  # good samples untouched
     assert not jnp.any(jnp.isnan(y))
+
+
+def test_constrained_fill_accepts_a_boolean_mask():
+    # a mask of the samples alone applies to every detector and stream
+    structure = StokesIQU.structure_for((2, 100), jnp.float64)
+    ninv = SymmetricBandToeplitzOperator(jnp.array([1.0, -0.2]), in_structure=structure)
+    x = StokesIQU.from_array(jax.random.normal(jax.random.key(0), (3, 2, 100)))
+    good = jnp.ones(100, bool).at[40:60].set(False)
+    everywhere = StokesIQU.from_array(jnp.broadcast_to(good, (3, 2, 100)))
+    mask = MaskOperator.from_boolean_mask(everywhere, in_structure=structure)
+    key = jax.random.key(1)
+    expected = fill_gaps_constrained(key, x, ninv, mask)
+    actual = fill_gaps_constrained(key, x, ninv, good)
+    assert_allclose(actual.data, expected.data, rtol=1e-12)
 
 
 def test_filled_gaps_have_zero_weighted_residual(dummy_x, dummy_ninv, dummy_mask_op):
@@ -110,7 +124,7 @@ def test_filled_gaps_have_zero_weighted_residual(dummy_x, dummy_ninv, dummy_mask
 
     Verifying it directly proves the fill is the inverse-noise-only solve -- no covariance `N`.
     """
-    y = gap_fill(
+    y = fill_gaps_constrained(
         jax.random.key(7),
         dummy_x,
         dummy_ninv,
@@ -125,6 +139,28 @@ def test_filled_gaps_have_zero_weighted_residual(dummy_x, dummy_ninv, dummy_mask
     assert_allclose(weighted_residual[bad], 0.0, atol=1e-6)
 
 
+@pytest.mark.parametrize('kind', ['toeplitz', 'fourier'])
+def test_constrained_fill_solves_detectors_of_unequal_noise(kind):
+    # the weighted residual vanishes in the gaps of each detector, relative to its level
+    level = jnp.array([1e-2, 1.0, 1e2])
+    structure = jax.ShapeDtypeStruct((3, 1_000), float)
+    bands = jnp.array([2.0, -0.9]) / level[:, None] ** 2
+
+    def spectrum(f):
+        return bands[:, :1] + 2 * bands[:, 1:] * jnp.cos(2 * jnp.pi * f)
+
+    if kind == 'toeplitz':
+        ninv = SymmetricBandToeplitzOperator(bands, in_structure=structure)
+    else:
+        ninv = FourierOperator(spectrum, in_structure=structure, sample_rate=1.0)
+    good = jnp.arange(1_000) % 200 < 150
+    x = level[:, None] * jax.random.normal(jax.random.key(0), structure.shape)
+    key = jax.random.key(1)
+    y = fill_gaps_constrained(key, x, ninv, good, rtol=1e-10)
+    residual = level[:, None] * ninv(y - generate_noise_realization(key, ninv))
+    assert_allclose(residual[:, ~good], 0, atol=1e-6)
+
+
 @pytest.mark.parametrize('sample_rate', [1.0, 10.0, 200.0])
 def test_filled_gaps_have_the_noise_level_of_the_model(sample_rate):
     n = 2**14
@@ -134,10 +170,7 @@ def test_filled_gaps_have_the_noise_level_of_the_model(sample_rate):
     x = expected[:, None] * jax.random.normal(jax.random.key(0), (2, n))
     ninv = toeplitz_inverse_covariance(WhiteNoiseModel(sigma), structure, sample_rate, 16)
     good = jnp.arange(n) % 1_000 < 500
-    mask = MaskOperator.from_boolean_mask(
-        jnp.broadcast_to(good, structure.shape), in_structure=structure
-    )
-    y = gap_fill(jax.random.key(1), x, ninv, mask)
+    y = fill_gaps_constrained(jax.random.key(1), x, ninv, good)
     assert_allclose(jnp.std(y[:, ~good], axis=1), expected, rtol=0.05)
 
 
@@ -179,3 +212,25 @@ def test_noise_realization_is_independent_between_streams(with_metadata):
     assert isinstance(xi, StokesIQU)
     correlation = jnp.corrcoef(xi.data.reshape(6, n))
     assert_allclose(correlation, jnp.eye(6), atol=0.1)
+
+
+@pytest.mark.parametrize('do_jit', [False, True])
+def test_interpolate_gaps(do_jit):
+    # padded ends and a gap, the same for two channels
+    func = jax.jit(interpolate_gaps) if do_jit else interpolate_gaps
+    t = np.arange(400)
+    valid = ((t >= 100) & (t < 200)) | ((t >= 250) & (t < 350))
+    signal = np.random.default_rng(0).normal(size=(2, 400)) + np.where(t < 225, 1.0, 30.0)
+    # the means of the valid samples in a window of 64 around the first and last of each stretch
+    windows = {100: (100, 133), 199: (168, 200), 250: (250, 283), 349: (318, 350)}
+    means = [[x[start:stop].mean() for start, stop in windows.values()] for x in signal]
+    lines = np.stack([np.interp(t, list(windows), mean) for mean in means])
+    actual = func(jnp.where(valid, signal, 1e6), jnp.array(valid))
+    assert_allclose(actual, np.where(valid, signal, lines), rtol=1e-12)
+
+
+def test_interpolate_gaps_without_valid_samples():
+    # a mask per channel: the first one is valid, the second one is flagged
+    x = jnp.full((2, 100), 1e6)
+    filled = interpolate_gaps(x, jnp.array([[True], [False]]))
+    assert_array_equal(filled, x.at[1].set(0))

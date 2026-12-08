@@ -12,7 +12,7 @@ from ._observation import (
 )
 from ._reader import ObservationReader
 from .config import MapMakingConfig
-from .gap_filling import gap_fill
+from .gap_filling import fill_gaps_constrained, interpolate_gaps
 from .mapmaker import MapMakingRun, MultiObservationMapMaker
 from .preconditioner import BJPreconditioner, make_two_level_preconditioner
 from .results import MapMakingResults
@@ -26,7 +26,8 @@ __all__ = [
     'AbstractSatelliteObservation',
     'FileBackedLazyObservation',
     'HashedObservationMetadata',
-    'gap_fill',
+    'fill_gaps_constrained',
+    'interpolate_gaps',
     'ObservationReader',
     'ReaderField',
     'MapMakingConfig',

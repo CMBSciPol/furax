@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `WhiteNoiseModel.from_net`, `WhiteNoiseModel.from_std` and `OneOverFNoiseModel.from_net` build a model from its NET or its standard deviation per sample (#531)
 - `toeplitz_inverse_covariance` builds the banded Toeplitz inverse covariance of any noise model from its PSD (#531)
 - `SymmetricBandToeplitzOperator.banded_inverse` approximates the inverse of the operator with the same band (#531)
+- `interpolate_gaps` replaces the flagged samples of a TOD by linear interpolation (#558)
 
 ### Changed
 
@@ -112,6 +113,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `NoiseModel.to_operator_fourier`, `to_array`, `l2_loss`, `log_psd` and `n_detectors` are removed
   - `apodization_window` moves to `furax.mapmaking.noise.toeplitz`
 - **Breaking:** `gap_fill` and `generate_noise_realization` no longer need the sample rate (#552)
+- **Breaking:** `gap_fill` is renamed `fill_gaps_constrained` (#558)
+- `fill_gaps_constrained` also takes a boolean mask, and by default preconditions its solve with the inverse of the diagonal of the inverse covariance (#558)
 
 ### Removed
 

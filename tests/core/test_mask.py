@@ -30,6 +30,15 @@ def test_mask_operator_broadcasting():
     assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize('mask', [[[True], [False]], [True], True])
+def test_mask_operator_broadcasts_the_last_axis(mask):
+    mask = jnp.array(mask)
+    x = jnp.arange(1.0, 21.0).reshape(2, 10)
+    op = MaskOperator.from_boolean_mask(mask, in_structure=as_structure(x))
+    assert_array_equal(op(x), jnp.where(mask, x, 0))
+    assert_array_equal(op.complement()(x), jnp.where(mask, 0, x))
+
+
 def test_mask_operator_non_broadcastable():
     """Test that non-broadcastable masks raise an error."""
     x = jnp.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])

@@ -101,6 +101,9 @@ def _check_and_pack(
     """Check shape compatibility and pack a boolean mask."""
     try:
         _ = jnp.broadcast_shapes(boolean_mask.shape, struct_leaf.shape)
+        # the packed axis cannot be broadcast afterwards, unlike the others, which stay compact
+        packed_shape = (*boolean_mask.shape[:-1], struct_leaf.shape[-1])
+        boolean_mask = jnp.broadcast_to(boolean_mask, packed_shape)
     except ValueError as exc:
         msg = 'Boolean mask shape must be broadcastable to leaf shape'
         raise ValueError(msg) from exc

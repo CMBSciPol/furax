@@ -100,7 +100,7 @@ class LBSObservation(AbstractSatelliteObservation[lbs.Observation]):
     def get_noise_model(self) -> None | OneOverFNoiseModel:
         return OneOverFNoiseModel.from_net(
             net=jnp.array(self.data.net_ukrts * 1e-6),
-            alpha=jnp.array(-self.data.alpha),
+            alpha=jnp.array(self.data.alpha),
             fk=jnp.array(self.data.fknee_mhz * 1e-3),
             f0=jnp.array(self.data.fmin_hz),
         )

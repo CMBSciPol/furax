@@ -50,6 +50,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SymmetricBandToeplitzOperator.banded_inverse` approximates the inverse of the operator with the same band (#531)
 - `interpolate_gaps` replaces the flagged samples of a TOD by linear interpolation (#558)
 - `fill_gaps_pca` fills the flagged samples of a TOD with the modes common to the detectors (#547)
+- `periodogram` estimates the PSD of each channel from one periodogram of the whole TOD, leaving out its `padding` (#533)
+- `window_valid_fraction`: the share of the white noise that the valid samples hold, which the noise fits divide out of a periodogram of gaps filled without noise (#533)
+- `bin_periodogram` averages the PSD of each channel in bins one resolution wide, then 1% wide, weighted by the independent ordinates they hold (#533)
+- `NoiseFitConfig.fill` selects how the mapmaker fills the flagged samples before the noise fit, without noise (#533)
 
 ### Changed
 
@@ -110,12 +114,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `AtmosphericNoiseModel` → `OneOverFNoiseModel`
   - `NoiseModel.inverse_operator` → `toeplitz_inverse_covariance(model, ...)` and `operator` → its `banded_inverse`, or `inverse_covariance` and `covariance` on `WhiteNoiseModel`; all take the `sample_rate` of the TOD
   - `NoiseModel.to_white_noise_model` → `white`
-  - `fit_psd_model`, `fit_white_noise_model` and `fit_atmospheric_psd_model` → `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit`, which fit a PSD from `padding_aware_welch` over the frequencies the caller keeps
+  - `fit_psd_model`, `fit_white_noise_model` and `fit_atmospheric_psd_model` → `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit`, which fit a PSD over the frequencies the caller keeps
   - `NoiseModel.to_operator_fourier`, `to_array`, `l2_loss`, `log_psd` and `n_detectors` are removed
   - `apodization_window` moves to `furax.mapmaking.noise.toeplitz`
 - **Breaking:** `gap_fill` and `generate_noise_realization` no longer need the sample rate (#552)
 - **Breaking:** `gap_fill` is renamed `fill_gaps_constrained` (#558)
 - `fill_gaps_constrained` also takes a boolean mask, and by default preconditions its solve with the inverse of the diagonal of the inverse covariance (#558)
+- **Breaking:** `OneOverFNoiseModel` takes a positive `alpha` and the PSD $\sigma^2 (f^\alpha + f_k^\alpha) / (f^\alpha + f_0^\alpha)$; its fit also fits `f0`, and keeps `alpha` below 6 and `fk` below the Nyquist frequency (#533)
+- **Breaking:** the noise fit estimates the PSD with `periodogram` instead of Welch segments: `padding_aware_welch` and `NoiseFitConfig.nperseg` are removed, and `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit` take the frequencies and PSD of `periodogram`, the `duration` of its window and the `valid_fraction` of its gaps filled without noise (#533)
 
 ### Removed
 

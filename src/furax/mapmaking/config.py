@@ -199,10 +199,25 @@ class SolverConfig:
 
 @dataclass
 class NoiseFitConfig:
-    r"""Options for fitting a parametric $1/f$ noise model to each detector's TOD PSD."""
+    r"""Options for fitting a parametric $1/f$ noise model to each detector's TOD PSD.
 
-    nperseg: int = 2_048
-    """Welch window length in samples."""
+    Examples:
+        Fill the flagged samples by linear interpolation (the default)
+
+            fitting:
+                fill: linear
+
+        Fill them with the modes common to the detectors
+
+            fitting:
+                fill: pca
+                pca_modes: 5
+
+        Use the values they hold
+
+            fitting:
+                fill: null
+    """
 
     max_iter: int = 100
     """Maximum number of minimiser iterations."""
@@ -222,6 +237,18 @@ class NoiseFitConfig:
     high_freq_nyquist: float = 0.02
     r"""PSD at $f >$ `high_freq_nyquist` $\times f_\mathrm{Nyquist}$ assumed white."""
 
+    fill: Literal['linear', 'pca'] | None = 'linear'
+    """How to fill the flagged samples before estimating the PSD.
+
+    - `None`: use the flagged samples as they are.
+    - `'linear'`: linear interpolation across each gap. Detectors are filled separately.
+    - `'pca'`: common modes across detectors combined with linear interpolation of the residual.
+      This requires `detector_tile_size=0`.
+    """
+
+    pca_modes: int = 3
+    """The number of modes common to the detectors (when `fill` is `'pca'`)."""
+
     mask_hwp_harmonics: bool = True
     """Mask HWP harmonics: $1f$, $2f$, $4f$."""
 
@@ -233,6 +260,10 @@ class NoiseFitConfig:
 
     ptc_freq: float = 1.4
     """PTC frequency used for masking (if used), in Hz."""
+
+    def __post_init__(self) -> None:
+        if self.pca_modes < 1:
+            raise ValueError(f"'pca_modes' must be >= 1, got {self.pca_modes}")
 
 
 @dataclass
@@ -1177,6 +1208,16 @@ class MapMakingConfig:
         if self.detector_tile_size and self.gap_treatment == GapTreatment.NESTED:
             raise ValueError(
                 'the nested gap treatment works on whole observations: set '
+                f'detector_tile_size to 0 (got {self.detector_tile_size})'
+            )
+        if (
+            self.detector_tile_size
+            and self.weighting.mode != WeightingMode.IDENTITY
+            and self.weighting.source == NoiseSource.FIT
+            and self.weighting.fitting.fill == 'pca'
+        ):
+            raise ValueError(
+                'the PCA fill of weighting.fitting works on whole observations: set '
                 f'detector_tile_size to 0 (got {self.detector_tile_size})'
             )
         if (

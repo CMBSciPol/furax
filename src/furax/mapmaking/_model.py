@@ -30,12 +30,14 @@ from .config import (
     TemplatesConfig,
     WeightingMode,
 )
+from .gap_filling import fill_gaps_pca, interpolate_gaps
 from .noise import (
     NoiseModel,
     OneOverFNoiseModel,
     WhiteNoiseModel,
-    padding_aware_welch,
+    periodogram,
     toeplitz_inverse_covariance,
+    window_valid_fraction,
 )
 from .templates import TemplateOperator, build_templates
 from .templates.gram import BlockGram, factor, template_gram
@@ -121,7 +123,7 @@ class TileModel:
             over_gap_budget = ~over_flagged & (gaps.counts(kept, n_samples) > gaps.budget)
         valid_detectors = ~(over_flagged | over_gap_budget)[:, None]
         M = _mask_projector(mask, valid_detectors, tod_format=tod_format)
-        noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples)
+        noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples, over_flagged)
         white = noise_model.white().inverse_covariance(tod_format.structure, sample_rate)
         if config.weighting.diagonal_matrix:
             Ninv = white
@@ -230,11 +232,14 @@ def _noise_model(
     data: Any,
     config: MapMakingConfig,
     tod_format: TODFormat,
-    n_samples: Int[Array, ''] | int | None = None,
+    n_samples: Int[Array, ''],
+    over_flagged: Bool[Array, ' det'] | None = None,
 ) -> tuple[PyTree[NoiseModel], Array]:
-    """The noise model and the sample rate of a tile.
+    """The noise model and the sample rate of a tile, given its fields.
 
-    The samples past the first `n_samples`, padding, are left out of a fit; all count without it.
+    A fitted model ignores the samples past `n_samples`, which pad the TOD, and fills the flagged
+    ones as `NoiseFitConfig.fill` says. The `over_flagged` detectors do not change the fit of the
+    others.
     """
     fs = _sample_rate(data[ReaderField.TIMESTAMPS])
     # One noise model covers every stream of a demodulated TOD: its per-detector parameters carry
@@ -246,32 +251,45 @@ def _noise_model(
     )
     if config.weighting.mode == WeightingMode.IDENTITY:
         return WhiteNoiseModel.from_std(jnp.ones(lead, dtype=tod_format.dtype), fs), fs
-    if config.weighting.source == NoiseSource.FIT:
-        fit_config = config.weighting.fitting
-        noise_model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
-        fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
-
-        nsamp = tod_format.n_samples
-        samples = tod_format.as_array(data[ReaderField.SAMPLE_DATA]).reshape(-1, nsamp)
-        sample_padding = 0 if n_samples is None else nsamp - n_samples
-        # the segments that hold a flagged sample are left out of the estimate, for every stream
-        valid = jnp.broadcast_to(_sample_mask(data, config), (*lead, nsamp)).reshape(-1, nsamp)
-        f, psd = padding_aware_welch(
-            samples,
-            sample_padding,
-            fs=fs,
-            nperseg=fit_config.nperseg,
-            valid=valid,
-        )
-        keep = _fit_frequencies(f, fs, fhwp, fit_config)
-        psd = psd.reshape(*lead, f.size)
-        noise_model = noise_model_class.fit(f, psd, keep=keep, config=fit_config)
-    else:
+    if config.weighting.source != NoiseSource.FIT:
         fits = data[ReaderField.NOISE_MODEL_FITS]  # (*lead, 4), already a plain array
         noise_model = OneOverFNoiseModel(*jnp.moveaxis(fits, -1, 0))
-        if config.binned:
-            noise_model = noise_model.white()
-    return noise_model, fs
+        return (noise_model.white() if config.binned else noise_model), fs
+
+    fit_config = config.weighting.fitting
+    shape = (*lead, tod_format.n_samples)
+    samples = tod_format.as_array(data[ReaderField.SAMPLE_DATA]).reshape(shape)
+    # the flags of a detector apply to its streams
+    valid = jnp.broadcast_to(data[ReaderField.VALID_SAMPLE_MASKS], shape)
+    padding = (0, tod_format.n_samples - n_samples)
+    if fit_config.fill is None:
+        # the flagged samples hold data, with their share of the white noise
+        f, psd = periodogram(samples, fs=fs, padding=padding)
+        fraction = 1.0
+    else:
+        # without noise: the fits divide out the share of the white noise the gaps lack
+        f, psd = periodogram(interpolate_gaps(samples, valid), fs=fs, padding=padding)
+        fraction = window_valid_fraction(~valid, padding=padding)
+    fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
+    keep = _fit_frequencies(f, fs, fhwp, fit_config)
+    if fit_config.fill == 'pca':
+        # the modes weight the detectors by their inverse white variance, from the linear fill;
+        # a detector of zero level, or over-flagged, is left out of the modes
+        white = WhiteNoiseModel.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)
+        sigma = white.sigma
+        weights = 1 / jnp.where(sigma > 0, sigma, jnp.inf) ** 2
+        if over_flagged is not None:
+            weights = jnp.where(over_flagged, 0, weights)
+        filled = fill_gaps_pca(samples, valid, weights, n_modes=fit_config.pca_modes)
+        f, psd = periodogram(filled, fs=fs, padding=padding)
+    if config.binned:
+        model = WhiteNoiseModel.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)
+        return model, fs
+    duration = n_samples / fs
+    model = OneOverFNoiseModel.fit(
+        f, psd, duration=duration, keep=keep, valid_fraction=fraction, config=fit_config
+    )
+    return model, fs
 
 
 def _sample_mask(data: Any, config: MapMakingConfig) -> Array:

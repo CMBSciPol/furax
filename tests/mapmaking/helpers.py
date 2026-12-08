@@ -205,7 +205,8 @@ class FailingLazyObservation(FakeLazyObservation):
         # get_data raises, so build the shape directly. Non-ground obs -> no scanning intervals.
         del intervals, sample_rate, good_ranges
         obs = FakeObservation(**self._kwargs)
-        return ObservationProbe(ObservationBufferShape(obs.n_detectors, obs.n_samples, 0))
+        shape = ObservationBufferShape(obs.n_detectors, obs.n_samples, 0)
+        return ObservationProbe(shape, sample_rate=obs.sample_rate)
 
     def get_data(self, requested_fields=None) -> FakeObservation:
         raise RuntimeError('simulated preprocessing failure')

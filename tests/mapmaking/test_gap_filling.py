@@ -1,3 +1,5 @@
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -6,10 +8,10 @@ import scipy.linalg
 from numpy.testing import assert_allclose, assert_array_equal
 
 from furax import FourierOperator, MaskOperator, SymmetricBandToeplitzOperator
-from furax.mapmaking import fill_gaps_constrained, interpolate_gaps
+from furax.mapmaking import fill_gaps_constrained, fill_gaps_pca, interpolate_gaps
 from furax.mapmaking._observation import HashedObservationMetadata
 from furax.mapmaking.gap_filling import generate_noise_realization
-from furax.mapmaking.noise import WhiteNoiseModel, toeplitz_inverse_covariance
+from furax.mapmaking.noise import WhiteNoiseModel, draw_stationary, toeplitz_inverse_covariance
 from furax.obs.stokes import StokesIQU
 
 
@@ -234,3 +236,126 @@ def test_interpolate_gaps_without_valid_samples():
     x = jnp.full((2, 100), 1e6)
     filled = interpolate_gaps(x, jnp.array([[True], [False]]))
     assert_array_equal(filled, x.at[1].set(0))
+
+
+def _staggered_gaps(n_dets: int, n: int) -> jax.Array:
+    """A gap of 100 samples per detector, no two of them at the same time."""
+    starts = 200 + 150 * jnp.arange(n_dets)[:, None]
+    t = jnp.arange(n)
+    return (t < starts) | (t >= starts + 100)
+
+
+def _atmosphere(n_dets: int, n: int) -> tuple[jax.Array, jax.Array]:
+    """Detectors of unequal white noise that share a drift, and their white levels per sample."""
+    keys = jax.random.split(jax.random.key(0), 4)
+    level = jnp.exp(0.5 * jax.random.normal(keys[1], (n_dets,)))
+    offsets = 100 * jax.random.normal(keys[2], (n_dets, 1))
+    return _drift(keys[0], n) + offsets + level[:, None] * jax.random.normal(
+        keys[3], (n_dets, n)
+    ), level
+
+
+def _drift(key: jax.Array, n: int) -> jax.Array:
+    """An atmospheric drift sampled at 20 Hz, of spectrum ∝ f⁻³ above 10 mHz."""
+    f = jnp.fft.rfftfreq(n, 1 / 20.0)
+    return draw_stationary(key, 0.1 * jnp.maximum(f, 0.01) ** -3, n, 20.0)
+
+
+def _rms(filled, x, level, where):
+    return jnp.sqrt(jnp.mean(((filled - x) / level[:, None]) ** 2, where=where))
+
+
+def _smallest_rms(level):
+    """The rms error of the best fill without noise, when the other detectors give the drift.
+
+    In units of its level, a detector has its own noise, which the fill cannot know, and the noise
+    of the weighted mean of the others.
+    """
+    weight = level**-2
+    return jnp.sqrt(jnp.mean(1 + weight / (jnp.sum(weight) - weight)))
+
+
+@pytest.mark.parametrize('do_jit', [False, True])
+def test_fill_gaps_pca_leaves_the_white_noise_only(do_jit):
+    x, level = _atmosphere(32, 2**13)
+    valid = _staggered_gaps(32, 2**13)
+
+    fill = partial(fill_gaps_pca, n_modes=1)
+    func = jax.jit(fill) if do_jit else fill
+    filled = func(jnp.where(valid, x, 1e6), valid, level**-2)
+    assert_array_equal(filled[valid], x[valid])
+    assert_allclose(_rms(filled, x, level, ~valid), _smallest_rms(level), rtol=0.05)
+    linear = interpolate_gaps(x, valid)
+    assert _rms(linear, x, level, ~valid) > 1.5 * _rms(filled, x, level, ~valid)
+    # only the ratios of the weights matter
+    assert_allclose(func(x, valid, 49 * level**-2), filled, rtol=1e-8)
+
+
+def test_fill_gaps_pca_interpolates_the_modes_that_the_valid_detectors_miss():
+    # three wafers of 16 detectors, each with a drift of its own besides the common one
+    n = 2**12
+    x, level = _atmosphere(48, n)
+    wafers = jnp.stack([_drift(k, n) for k in jax.random.split(jax.random.key(5), 3)])
+    x = x + jnp.repeat(wafers, 16, axis=0)
+    # the first wafer is flagged at once: no valid detector measures its own drift there
+    valid = jnp.ones((48, n), dtype=bool).at[:16, 2000:2400].set(False)
+    filled = fill_gaps_pca(x, valid, level**-2, n_modes=4)
+    linear = interpolate_gaps(x, valid)
+    assert _rms(filled, x, level, ~valid) < 1.1 * _rms(linear, x, level, ~valid)
+
+
+def test_fill_gaps_pca_leaves_out_the_detectors_of_zero_weight():
+    x, level = _atmosphere(8, 2**12)
+    x = x.at[0].add(1e3 * jnp.sin(jnp.arange(2**12) / 50))  # a strong mode of its own
+    valid = _staggered_gaps(8, 2**12)
+    weights = (level**-2).at[0].set(0)
+    filled = fill_gaps_pca(x, valid, weights, n_modes=1)
+    assert_array_equal(filled[valid], x[valid])
+    others = fill_gaps_pca(x[1:], valid[1:], weights[1:], n_modes=1)
+    assert_allclose(filled[1:], others, rtol=1e-8)
+    assert_allclose(filled[0], interpolate_gaps(x[0], valid[0]), rtol=1e-12)
+
+
+def test_fill_gaps_pca_does_not_depend_on_the_padding():
+    n = 2**12
+    x, level = _atmosphere(8, n)
+    weights = level**-2
+    valid = _staggered_gaps(8, n)
+    padded = jnp.zeros((8, 2 * n)).at[:, :n].set(x)
+    padded_valid = jnp.zeros((8, 2 * n), bool).at[:, :n].set(valid)
+    assert_allclose(
+        fill_gaps_pca(padded, padded_valid, weights)[:, :n],
+        fill_gaps_pca(x, valid, weights),
+        rtol=1e-8,
+    )
+
+
+def test_fill_gaps_pca_handles_detectors_without_samples_or_weight():
+    x, level = _atmosphere(8, 2**12)
+    x = x.at[0].set(1e6).at[1].set(3.0)
+    valid = _staggered_gaps(8, 2**12).at[0].set(False)
+    # the second detector is constant: its weight is zero
+    weights = (level**-2).at[1].set(0)
+    filled = fill_gaps_pca(x, valid, weights)
+    assert jnp.all(jnp.isfinite(filled))
+    assert_array_equal(filled[valid], x[valid])
+    assert_array_equal(filled[0], 0)
+    assert_allclose(filled[1], 3.0, rtol=1e-12)
+    # they do not change the modes of the others
+    assert_allclose(filled[2:], fill_gaps_pca(x[2:], valid[2:], weights[2:]), rtol=1e-8)
+
+
+def test_fill_gaps_pca_treats_each_stream_on_its_own():
+    x, level = _atmosphere(8, 2**12)
+    valid = _staggered_gaps(8, 2**12)
+    streams = jnp.stack([x, x[::-1] ** 2])
+    weights = jnp.stack([level**-2, level[::-1] ** -4])
+    filled = fill_gaps_pca(streams, valid, weights)
+    for k in range(2):
+        assert_allclose(filled[k], fill_gaps_pca(streams[k], valid, weights[k]), rtol=1e-8)
+
+
+@pytest.mark.parametrize('n_modes', [0, 4])  # at least one mode, fewer than the detectors
+def test_fill_gaps_pca_rejects_out_of_range_n_modes(n_modes):
+    with pytest.raises(ValueError, match='n_modes'):
+        fill_gaps_pca(jnp.zeros((4, 100)), jnp.ones(100, bool), jnp.ones(4), n_modes=n_modes)

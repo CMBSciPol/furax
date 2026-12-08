@@ -121,17 +121,13 @@ class TestIdentityNoise:
 
 
 def test_restrict_streams_keeps_the_streams_of_the_map():
-    # streams told apart by their values: stream k of the read data holds k
-    tod = StokesIQU.from_array(jnp.arange(3.0)[:, None, None] * jnp.ones((3, 2, 5)))
-    fits = jnp.arange(3.0)[:, None, None] * jnp.ones((3, 2, 4))
-    data = {ReaderField.SAMPLE_DATA: tod, ReaderField.NOISE_MODEL_FITS: fits}
-
-    data, restricted = restrict_streams(data, tod, 'QU')
-
-    assert isinstance(restricted, StokesQU)
-    assert_array_equal(restricted.data, tod.data[1:])
-    assert_array_equal(data[ReaderField.SAMPLE_DATA].data, tod.data[1:])
-    assert_array_equal(data[ReaderField.NOISE_MODEL_FITS], fits[1:])
+    tod = jnp.arange(30.0).reshape(3, 2, 5)  # (stream, detector, sample)
+    fits = jnp.arange(24.0).reshape(3, 2, 4)  # (stream, detector, parameter)
+    data = {ReaderField.SAMPLE_DATA: StokesIQU.from_array(tod), ReaderField.NOISE_MODEL_FITS: fits}
+    restricted = restrict_streams(data, 'QU')
+    assert isinstance(restricted[ReaderField.SAMPLE_DATA], StokesQU)
+    assert_array_equal(restricted[ReaderField.SAMPLE_DATA].data, tod[1:])
+    assert_array_equal(restricted[ReaderField.NOISE_MODEL_FITS], fits[1:])
 
 
 def _pomme_config(tau: int) -> MapMakingConfig:

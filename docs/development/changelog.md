@@ -113,6 +113,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `apodization_window` moves to `furax.mapmaking.noise.toeplitz`
 - **Breaking:** `gap_fill` and `generate_noise_realization` no longer need the sample rate (#552)
 
+### Removed
+
+- **Breaking:** the `fill` gap treatment, `GapTreatment.FILL`, with `GapsConfig.fill_options` and `GapFillingConfig`: use `explicit`, the default (#555)
+
 ### Fixed
 
 - `LowRankFourierOperator` with `batch_size=1` no longer holds a second copy of its input on jaxlib 0.11 (#517)

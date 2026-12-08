@@ -25,7 +25,6 @@ __all__ = [
     'TwoLevelConfig',
     'GapsConfig',
     'GapTreatment',
-    'GapFillingConfig',
     'NestedConfig',
     'ExplicitGapsConfig',
     'LandscapeConfig',
@@ -80,9 +79,6 @@ class GapTreatment(Enum):
     - `MASK` sets the gaps to zero, in the data and in the model of the sky: the weight is
       $M N^{-1} M$. The map is unbiased, but has the minimum variance only if $N$ is diagonal: a
       correlated weight takes the zeros for real samples. It is the cheapest treatment.
-    - `FILL` replaces the gaps of the data by a noise realization constrained by the good samples,
-      but still sets those of the model of the sky to zero. This mismatch biases the map: it loses
-      sky signal, mostly at large scales.
     - `NESTED` gives the gaps no weight at all: the weight is $M (M N M)^{-1} M$, with the inverse
       taken over the good samples. The map is unbiased and has the minimum variance, up to the
       accuracy of an inner solve in each step of the solver, which makes the steps expensive.
@@ -98,15 +94,10 @@ class GapTreatment(Enum):
       the treatment configured. Under a correlated weight, prefer another treatment.
     - `NESTED` suits small runs, as a reference for the others. It needs
       `MapMakingConfig.detector_tile_size = 0`.
-    - `FILL` is not recommended when the sky signal matters. It also needs
-      `MapMakingConfig.detector_tile_size = 0`, and does not support templates.
     """
 
     MASK = 'mask'
     """Set the gaps to zero: exact for diagonal weights, suboptimal for correlated ones."""
-
-    FILL = 'fill'
-    """Fill the gaps of the data with a constrained noise realization: loses sky signal."""
 
     NESTED = 'nested'
     """Weight the good samples alone: unbiased and minimum-variance, but expensive."""
@@ -864,23 +855,6 @@ class TemplatesConfig:
         )
 
 
-@dataclass(frozen=True)
-class GapFillingConfig:
-    """Specific gap-filling options."""
-
-    seed: int = 286502183
-    """An integer seed for the noise realization"""
-
-    max_steps: int = 50
-    """The maximum number of iteration steps to invert the system"""
-
-    rtol: float = 1e-4
-    """The relative tolerance of the solver for the gap-filling solve"""
-
-    precondition: bool = False
-    """Precondition the flagged-subspace solve with the noise-model covariance (off by default)."""
-
-
 @dataclass
 class NestedConfig:
     """Inner-solver options for the nested-inverse gap weight (`GapTreatment.NESTED`)."""
@@ -944,13 +918,6 @@ class GapsConfig:
             gaps:
                 treatment: mask
 
-        Gap-fill the RHS with a constrained noise realization
-
-            gaps:
-                treatment: fill
-                fill_options:
-                    seed: 42
-
         Unbiased, minimum-variance nested-inverse weighting
 
             gaps:
@@ -970,9 +937,6 @@ class GapsConfig:
 
     treatment: GapTreatment = GapTreatment.EXPLICIT
     """How flagged samples enter the weighting."""
-
-    fill_options: GapFillingConfig = field(default_factory=GapFillingConfig)
-    """Options to pass to the gap-filling operator (when `treatment` is `FILL`)."""
 
     nested: NestedConfig = field(default_factory=NestedConfig)
     """Inner-solver options (when `treatment` is `NESTED`)."""
@@ -1181,7 +1145,7 @@ class MapMakingConfig:
     the TOD itself, everything computed from it only takes memory in proportion to the tile rather
     than to the whole observation. An observation's last tile is padded with empty detectors. A
     size of 0 makes each observation one tile, as wide as the widest of its bucket (required for
-    gap-filling and nested gap treatment with a non-diagonal noise model).
+    the nested gap treatment with a non-diagonal noise model).
     """
 
     fft_friendly_sample_count: bool = False
@@ -1210,41 +1174,23 @@ class MapMakingConfig:
             and self.pointing.interpolation == 'bilinear'
         ):
             raise ValueError('Bilinear pointing needs ring ordering: set healpix.ordering to ring.')
-        if (
-            self.detector_tile_size
-            and not self.binned
-            and self.gaps.treatment in (GapTreatment.FILL, GapTreatment.NESTED)
-        ):
+        if self.detector_tile_size and self.gap_treatment == GapTreatment.NESTED:
             raise ValueError(
-                f'the {self.gaps.treatment.value} gap treatment works on whole observations: set '
+                'the nested gap treatment works on whole observations: set '
                 f'detector_tile_size to 0 (got {self.detector_tile_size})'
             )
-        if (injection := self.injection) is not None:
-            if (
-                injection.mode == InjectionMode.REPLACE
-                and self.weighting.mode != WeightingMode.IDENTITY
-                and self.weighting.source == NoiseSource.FIT
-            ):
-                raise ValueError(
-                    'injection.mode=replace removes the noise from the data, so the weights cannot '
-                    'be fit from them: set weighting.source to precomputed.'
-                )
-            if (
-                injection.mode == InjectionMode.RESPONSE
-                and self.gaps.treatment == GapTreatment.FILL
-                and not self.binned
-            ):
-                raise ValueError(
-                    'injection.mode=response needs a map linear in the data: gap filling is not.'
-                )
+        if (
+            self.injection is not None
+            and self.injection.mode == InjectionMode.REPLACE
+            and self.weighting.mode != WeightingMode.IDENTITY
+            and self.weighting.source == NoiseSource.FIT
+        ):
+            raise ValueError(
+                'injection.mode=replace removes the noise from the data, so the weights cannot '
+                'be fit from them: set weighting.source to precomputed.'
+            )
         if self.pomme_tau is not None:
             self._check_pomme()
-        if self.use_templates and not self.binned and self.gaps.treatment == GapTreatment.FILL:
-            # gap filling bypasses the template path
-            raise ValueError(
-                'Templates with correlated weighting require gaps.treatment=mask, nested '
-                'or explicit.'
-            )
         if self.templates is not None and not self.binned:
             self._check_explicit_templates()
         if (templates := self.templates) is not None:

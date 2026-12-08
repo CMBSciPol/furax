@@ -37,8 +37,7 @@ from ._model import (
     restrict_streams,
 )
 from ._observation import ReaderField
-from .config import GapTreatment, InjectionMode, MapMakingConfig
-from .gap_filling import gap_fill
+from .config import InjectionMode, MapMakingConfig
 from .layout import TileBucket, TilePlacement
 from .templates import TemplateOperator
 from .templates.gram import factor
@@ -90,7 +89,6 @@ def tile_kernel(
         landscape: The landscape of the maps.
         gaps: The spline model of the explicit gaps of the bucket, if any.
     """
-    fill_gaps = config.gap_treatment == GapTreatment.FILL
     sky_landscape = landscape.with_stokes(config.read_stokes)
     replaces = config.injection is not None and config.injection.mode == InjectionMode.REPLACE
 
@@ -103,13 +101,7 @@ def tile_kernel(
             shape = jax.tree.leaves(tod)[0].shape
             H = acquisition_operator(data, config, sky_landscape)
             data = inject(H, sky, data, unpadded(padding, shape), replaces)
-        tod = raw = data[ReaderField.SAMPLE_DATA]
-        if fill_gaps:
-            # Gap filling needs whole observations, so it only runs with one tile per observation
-            # (see `MapMakingConfig`). The RHS uses the filled TOD; the models are still built
-            # from the raw one.
-            tod = jax.lax.cond(use, lambda: _filled(data, padding, config, landscape), lambda: raw)
-        return _contribution(data, tod, padding, use, config, landscape, gaps)
+        return _contribution(data, padding, use, config, landscape, gaps)
 
     return kernel
 
@@ -158,19 +150,19 @@ def bucket_tiles(
 
 def _contribution(
     data: dict[str, Any],
-    tod: PyTree[Array],
     padding: Any,
     use: Array,
     config: MapMakingConfig,
     landscape: StokesLandscape,
     gaps: GapSplines | None,
 ) -> tuple[Any, ...]:
-    """The contribution of one tile, from the fields read for it and its TOD."""
+    """The contribution of one tile."""
     temperature = None
     if config.read_stokes != landscape.stokes:
         # The extra streams read, the I one for the T2P template, stay out of the model
         temperature = data[ReaderField.SAMPLE_DATA].i
-        data, tod = restrict_streams(data, tod, landscape.stokes)
+        data = restrict_streams(data, landscape.stokes)
+    tod = data[ReaderField.SAMPLE_DATA]
     # Padding/failed observations contribute nothing
     model = TileModel.create(data, padding, config, landscape, use, gaps)
 
@@ -187,15 +179,10 @@ def _contribution(
     hits = jnp.int64(hit_pointing.T(StokesI(masked)).i)
 
     implicit = templates = shared = None
-    if config.use_templates:  # templates are rejected with gap filling (see `MapMakingConfig`)
+    if config.use_templates:
         implicit, templates, shared = assemble_templates(data, config, model, temperature)
-        wd = model.deprojected_weight(implicit)(tod)
-        map_rhs = model.H.T(wd)
-    else:
-        # Gaps filled: skip the data-side mask so the fill survives N⁻¹.
-        filled = config.gap_treatment == GapTreatment.FILL
-        map_rhs = (model.rhs_operator_prefilled if filled else model.rhs_operator)(tod)
-        wd = None
+    wd = model.deprojected_weight(implicit)(tod)
+    map_rhs = model.H.T(wd)
     rhs: dict[AmplitudeKind, Any] = dict.fromkeys(AMPLITUDE_KINDS)
     gap_preconditioner = None
     shared_outputs = (None, None, None)
@@ -214,31 +201,6 @@ def _contribution(
     }
     tile = Tile(model, implicit, explicit, gap_preconditioner)
     return hits, map_rhs, rhs, shared_outputs, tile
-
-
-def _filled(
-    data: dict[str, Any], padding: Any, config: MapMakingConfig, landscape: StokesLandscape
-) -> PyTree[Array]:
-    """The TOD of a tile, its gaps filled by a constrained noise realization."""
-    model = TileModel.create(data, padding, config, landscape)
-    # Only reached under GapTreatment.FILL, where W is the plain inner-mask weight.
-    assert isinstance(model.W, WeightOperator)
-    # Optional M_b N M_b preconditioner (covariance from the noise model).
-    preconditioner = None
-    if config.gaps.fill_options.precondition:
-        cov = model.covariance(config.weighting)
-        m_bad = model.M.complement()
-        preconditioner = (m_bad @ cov @ m_bad).reduce()
-    return gap_fill(
-        jax.random.key(config.gaps.fill_options.seed),
-        data[ReaderField.SAMPLE_DATA],
-        model.W.weight,
-        model.M,
-        max_cg_steps=config.gaps.fill_options.max_steps,
-        rtol=config.gaps.fill_options.rtol,
-        preconditioner=preconditioner,
-        metadata=data[ReaderField.METADATA],
-    )
 
 
 def _gap_system(model: TileModel, tod: PyTree[Array]) -> tuple[Array, DiagonalOperator]:

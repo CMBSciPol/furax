@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 
 from furax.core._base import structure_equal
 from furax.mapmaking import AbstractLazyObservation, MapMakingConfig, MultiObservationMapMaker
@@ -44,6 +44,7 @@ from tests.mapmaking.helpers import (
     GappyLazyGroundObservation,
     ProbeFailingLazyObservation,
     accumulate,
+    assert_same_map,
     furax_records,
 )
 
@@ -123,54 +124,6 @@ def test_model_matches_the_reader_and_the_landscape(stokes, demodulated):
         assert tiles.stacked.model.noise_model.sigma.shape[1] == len(stokes)
 
 
-@pytest.mark.parametrize('demodulated', [False, True], ids=['modulated', 'demodulated'])
-def test_failed_observation_is_excluded(demodulated):
-    # One good observation + one whose load fails: the run must complete, exclude the failed
-    # observation (contributing nothing, no NaN), and report it.
-    config = _config('healpix', 'IQU', demodulated=demodulated)
-    mixed = [FakeLazyObservation(seed=0), FailingLazyObservation(seed=1)]
-    maker = MultiObservationMapMaker(config).prepare(mixed)
-    with furax_records(logging.WARNING) as records:
-        results = maker.make_maps()
-
-    assert results.failed_observations == ['failing_obs']
-    (warning,) = [r for r in records if r.levelno == logging.WARNING]
-    assert 'simulated preprocessing failure' in (warning.getMessage())
-    assert results.hit_map.shape == maker.landscape.shape
-    assert results.icov.shape == (3, 3, *maker.landscape.shape)
-    assert all(jnp.all(jnp.isfinite(x)) for x in jax.tree.leaves(results.map))
-    assert jnp.all(jnp.isfinite(results.icov))
-
-    # one row per observation, the failed one not loaded
-    data = mixed[0].get_data()
-    observations = results.observations
-    assert observations['name'].to_list() == [data.name, 'failing_obs']
-    assert observations['loaded'].to_list() == [True, False]
-    assert observations['n_samples'].to_list() == [data.n_samples, 0]
-    assert observations['probed_samples'][0] == data.n_samples
-    assert observations['error'].to_list() == [
-        None,
-        'load failed: RuntimeError: simulated preprocessing failure',
-    ]
-    # one row per detector read, the failed observation's none
-    detectors = results.detectors
-    assert detectors['observation'].to_list() == [0] * data.n_detectors
-    assert detectors['detector'].to_list() == list(range(data.n_detectors))
-    assert detectors['name'].to_list() == data.detectors
-    assert detectors['xi'].null_count() == 0
-    sigma = [c for c in detectors.columns if c.startswith('sigma')]
-    assert sigma and all(detectors[c].is_finite().all() for c in sigma)
-    stats = results.solver_stats
-    assert stats['num_steps'] == 1  # binned map
-    assert stats['converged'] and len(stats['residuals']) == stats['num_steps'] + 1
-
-    # the failed observation contributes nothing -> identical to mapping only the good one
-    good_only = [FakeLazyObservation(seed=0)]
-    expected = MultiObservationMapMaker(config).make_maps(good_only)
-    assert eqx.tree_equal(results.hit_map, expected.hit_map)
-    assert eqx.tree_equal(results.map, expected.map, rtol=1e-6, atol=1e-6)
-
-
 def test_one_mapmaker_maps_successive_datasets():
     config = _config('healpix', 'IQU', identity_noise=True)
     datasets = [
@@ -185,6 +138,67 @@ def test_one_mapmaker_maps_successive_datasets():
         assert eqx.tree_equal(results.map, expected.map, rtol=1e-6, atol=1e-6)
 
 
+class TestFailedObservations:
+    """Observations that fail to load or to be probed: the run goes on without them."""
+
+    @pytest.mark.parametrize('case', ['shared_bucket', 'own_bucket', 'explicit_gaps'])
+    def test_map_is_that_of_the_other_observations(self, case):
+        """The failed observation is read as placeholder values, which must not reach the map.
+
+        It is padded to the length of the others in a shared bucket, or is the only one of its
+        bucket. With explicit gaps, it also has a correlated weight and gap amplitudes of its own.
+        """
+        if case == 'explicit_gaps':
+            config = _correlated_config(correlation_length=64)
+            config.solver = SolverConfig(rtol=1e-8, atol=0, max_steps=200)
+            good = [GappyLazyGroundObservation(seed=i, n_samples=512) for i in (1, 2)]
+        else:
+            config = _config('healpix', 'IQU', max_buckets=1 if case == 'shared_bucket' else 3)
+            good = [FakeLazyObservation(seed=n, n_samples=n) for n in (640, 1536)]
+        failing = FailingLazyObservation(seed=0, n_samples=512)
+        results = MultiObservationMapMaker(config).make_maps([failing, *good])
+        expected = MultiObservationMapMaker(config).make_maps(good)
+        assert results.failed_observations == ['failing_obs']
+        assert_array_equal(results.hit_map, expected.hit_map)
+        atol = 1e-6 * float(jnp.abs(expected.map.data).max())
+        assert_same_map(results, expected, rtol=1e-6, atol=atol)
+
+    @pytest.mark.parametrize('demodulated', [False, True], ids=['modulated', 'demodulated'])
+    def test_failed_load_is_reported(self, demodulated):
+        """In a warning and in the observations table; the detectors table leaves it out."""
+        good = FakeLazyObservation(seed=0)
+        config = _config('healpix', 'IQU', demodulated=demodulated)
+        with furax_records(logging.WARNING) as records:
+            results = MultiObservationMapMaker(config).make_maps([good, FailingLazyObservation()])
+        # the reader also logs the traceback, as an error
+        (warning,) = [r for r in records if r.levelno == logging.WARNING]
+        assert 'simulated preprocessing failure' in warning.getMessage()
+        data = good.get_data()
+        observations = results.observations
+        assert observations['name'].to_list() == [data.name, 'failing_obs']
+        assert observations['loaded'].to_list() == [True, False]
+        assert observations['n_samples'].to_list() == [data.n_samples, 0]
+        error = 'load failed: RuntimeError: simulated preprocessing failure'
+        assert observations['error'].to_list() == [None, error]
+        assert results.detectors['observation'].to_list() == [0] * data.n_detectors
+
+    def test_failed_probe_is_reported_and_sized_as_the_longest(self):
+        """Its length is unknown before the read: its buffer must fit any of the others."""
+        observations = [
+            ProbeFailingLazyObservation(seed=0, n_samples=32),
+            FakeLazyObservation(seed=1, n_samples=128),
+            FakeLazyObservation(seed=2, n_samples=256),
+        ]
+        config = _config('healpix', 'IQU', max_buckets=3)
+        maker = MultiObservationMapMaker(config).prepare(observations)
+        assert maker._catalog.probe_failed.tolist() == [True, False, False]
+        assert maker._probe_shapes[0] == maker._probe_shapes[2]
+        row = maker._catalog.to_table().row(0, named=True)
+        assert not row['loaded']
+        assert row['probed_samples'] == 0
+        assert row['error'] == 'probe failed: RuntimeError: simulated shape-probe failure'
+
+
 class TestBuckets:
     """Observations of different lengths, grouped into buckets of a common buffer shape.
 
@@ -196,16 +210,6 @@ class TestBuckets:
 
     def _observations(self):
         return [FakeLazyObservation(seed=i, n_samples=n) for i, n in enumerate(self.N_SAMPLES)]
-
-    @staticmethod
-    def _correlated_config(correlation_length: int) -> MapMakingConfig:
-        config = _config('healpix', 'IQU', max_buckets=3)
-        config.weighting = WeightingConfig(
-            mode=WeightingMode.TOEPLITZ,
-            source=NoiseSource.PRECOMPUTED,
-            correlation_length=correlation_length,
-        )
-        return config
 
     @pytest.mark.parametrize('max_buckets', [1, 2, 3])
     def test_layout_follows_config(self, max_buckets):
@@ -251,34 +255,6 @@ class TestBuckets:
         assert eqx.tree_equal(one_result.icov, many_result.icov, rtol=1e-10, atol=1e-12)
         assert eqx.tree_equal(one_result.map, many_result.map, rtol=1e-10, atol=1e-12)
 
-    def test_failed_observation_in_a_bucket(self):
-        # the failing observation is the short one, alone in its bucket once split
-        config = _config('healpix', 'IQU', max_buckets=3)
-        observations = self._observations()
-        observations[0] = FailingLazyObservation(seed=0, n_samples=self.N_SAMPLES[0])
-        results = MultiObservationMapMaker(config).make_maps(observations)
-        assert results.failed_observations == ['failing_obs']
-        expected = MultiObservationMapMaker(config).make_maps(observations[1:])
-        assert eqx.tree_equal(results.hit_map, expected.hit_map)
-        assert eqx.tree_equal(results.map, expected.map, rtol=1e-6, atol=1e-6)
-
-    def test_probe_failed_observation_inherits_a_safe_shape(self):
-        config = self._correlated_config(correlation_length=64)
-        observations = [
-            ProbeFailingLazyObservation(seed=0, n_samples=32),
-            GappyLazyGroundObservation(seed=1, n_samples=128),
-            GappyLazyGroundObservation(seed=2, n_samples=256),
-        ]
-        maker = MultiObservationMapMaker(config).prepare(observations)
-        shapes = maker._probe_shapes
-        assert maker._catalog.probe_failed.tolist() == [True, False, False]
-        assert shapes[0] == shapes[2]
-        # its row keeps why, before anything is read
-        row = maker._catalog.to_table().row(0, named=True)
-        assert not row['loaded']
-        assert row['probed_samples'] == 0
-        assert row['error'] == 'probe failed: RuntimeError: simulated shape-probe failure'
-
     def test_fft_friendly_sample_count_pads_the_buffers(self):
         config = _config('healpix', 'IQU', max_buckets=2)
         config.fft_friendly_sample_count = True
@@ -299,11 +275,8 @@ class TestBuckets:
         assert maker.layout.buckets[0].envelope.sample_count == 100
         assert maker.fit_config.weighting.fitting.nperseg == 97
 
-    @pytest.mark.parametrize('treatment', [GapTreatment.EXPLICIT, GapTreatment.FILL])
-    def test_bucket_envelope_covers_toeplitz_support(self, treatment):
-        config = self._correlated_config(correlation_length=64)
-        config.detector_tile_size = 0
-        config.gaps.treatment = treatment
+    def test_bucket_envelope_covers_toeplitz_support(self):
+        config = _correlated_config(correlation_length=64)
         observations = [GappyLazyGroundObservation(seed=0, n_samples=32)]
         observations.extend(GappyLazyGroundObservation(seed=i, n_samples=256) for i in (1, 2))
         maker = MultiObservationMapMaker(config).prepare(observations)
@@ -426,6 +399,16 @@ def _config(
     )
 
 
+def _correlated_config(correlation_length: int) -> MapMakingConfig:
+    config = _config('healpix', 'IQU', max_buckets=3)
+    config.weighting = WeightingConfig(
+        mode=WeightingMode.TOEPLITZ,
+        source=NoiseSource.PRECOMPUTED,
+        correlation_length=correlation_length,
+    )
+    return config
+
+
 def test_nested_healpix_gives_the_ring_map():
     observations = _observations('sotodlib')
     ring = MultiObservationMapMaker(_config('healpix', 'IQU', identity_noise=True)).make_maps(
@@ -457,20 +440,10 @@ class TestGapTreatmentMapMaker:
             solver=SolverConfig(rtol=1e-6, atol=0, max_steps=30),
             landscape=LandscapeConfig(stokes='IQU', healpix=HealpixConfig(nside=8)),
             pointing=PointingConfig(on_the_fly=True, interpolation='nearest'),
-            detector_tile_size=0,  # gap filling and nested gaps work on whole observations
+            detector_tile_size=0,  # nested gaps work on whole observations
         )
         cfg.gaps.treatment = treatment
         return cfg
-
-    def test_ml_mapmaker_with_gap_filling(self):
-        """The full solve completes and yields a finite map over gappy observations."""
-        observations = [GappyLazyGroundObservation(seed=i) for i in range(2)]
-        config = self._config(GapTreatment.FILL)
-        results = MultiObservationMapMaker(config).make_maps(observations)
-        assert all(bool(jnp.all(jnp.isfinite(x))) for x in jax.tree.leaves(results.map))
-        assert bool(jnp.all(jnp.isfinite(results.icov)))
-        assert jnp.all(results.hit_map >= 0)
-        assert results.solver_stats is not None
 
     @pytest.mark.parametrize('case', ['plain', 'templates', 'demodulated'])
     def test_explicit_gaps_of_one_sample_give_the_nested_map(self, case):
@@ -578,18 +551,5 @@ class TestGapTreatmentMapMaker:
         assert results.detectors['over_flagged'].sum() == n_gappy
 
         expected = MultiObservationMapMaker(config).make_maps([mixed[1]])
-        assert eqx.tree_equal(results.hit_map, expected.hit_map)
-        assert eqx.tree_equal(results.map, expected.map, rtol=1e-6, atol=1e-6)
-
-    def test_gap_fill_skips_failed_observation(self):
-        """The ``real & valid`` gate: a failed load is read as filler and never gap-filled."""
-        config = self._config(GapTreatment.FILL)
-        mixed = [GappyLazyGroundObservation(seed=0), FailingLazyObservation(seed=1)]
-        results = MultiObservationMapMaker(config).make_maps(mixed)
-        assert results.failed_observations == ['failing_obs']
-        assert all(bool(jnp.all(jnp.isfinite(x))) for x in jax.tree.leaves(results.map))
-
-        good_only = [GappyLazyGroundObservation(seed=0)]
-        expected = MultiObservationMapMaker(config).make_maps(good_only)
         assert eqx.tree_equal(results.hit_map, expected.hit_map)
         assert eqx.tree_equal(results.map, expected.map, rtol=1e-6, atol=1e-6)

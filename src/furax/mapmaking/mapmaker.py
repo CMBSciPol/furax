@@ -318,7 +318,7 @@ class MapMakingRun[T]:
 
     @property
     def reader_fields(self) -> set[str]:
-        rhs_fields = {ReaderField.METADATA, ReaderField.SAMPLE_DATA}
+        rhs_fields = {ReaderField.SAMPLE_DATA}
         model_fields = TileModel.required_reader_fields(self.config)
         templates = self.config.templates
         template_fields = set() if templates is None else required_reader_fields(templates)

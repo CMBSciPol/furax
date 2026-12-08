@@ -28,7 +28,6 @@ from .config import (
     NoiseFitConfig,
     NoiseSource,
     TemplatesConfig,
-    WeightingConfig,
     WeightingMode,
 )
 from .noise import (
@@ -38,7 +37,6 @@ from .noise import (
     padding_aware_welch,
     toeplitz_inverse_covariance,
 )
-from .noise.toeplitz import apodization_window
 from .templates import TemplateOperator, build_templates
 from .templates.gram import BlockGram, factor, template_gram
 from .templates.pomme import PommeProjectionOperator
@@ -94,8 +92,8 @@ class TileModel:
         padding: Any,
         config: MapMakingConfig,
         landscape: StokesLandscape,
-        use: Bool[Array, ''] | bool = True,
-        gaps: GapSplines | None = None,
+        use: Bool[Array, ''],
+        gaps: GapSplines | None,
     ) -> Self:
         """Build the model of a tile from the fields read for its detectors.
 
@@ -112,7 +110,7 @@ class TileModel:
         """
         H = acquisition_operator(data, config, landscape)
         tod_format = _tod_format(H)
-        mask = _sample_mask(data, config) & jnp.asarray(use)
+        mask = _sample_mask(data, config) & use
         n_detectors, n_samples = real_extent(padding, mask.shape)
         # a padding tile or a failed observation has no detectors to drop
         n_detectors = jnp.where(use, n_detectors, 0)
@@ -167,8 +165,6 @@ class TileModel:
                 fields.update({ReaderField.SAMPLE_DATA, ReaderField.HWP_ANGLES})
             else:
                 fields.add(ReaderField.NOISE_MODEL_FITS)
-        if config.gap_treatment == GapTreatment.FILL:
-            fields.add(ReaderField.METADATA)
         return fields
 
     @property
@@ -188,35 +184,6 @@ class TileModel:
         """The basis $C$ of the explicit gaps, from the mask."""
         assert self.gaps is not None
         return self.gaps.basis(self.M, self.n_samples)
-
-    @property
-    def rhs_operator(self) -> AbstractLinearOperator:
-        return (self.H.T @ self.W @ self.F).reduce()
-
-    @property
-    def rhs_operator_prefilled(self) -> AbstractLinearOperator:
-        """RHS operator for gap-filled data: the data-side mask is dropped.
-
-        Gap-filling already replaced the flagged samples with a constrained realization so that
-        ``N⁻¹`` applies cleanly across the gaps; re-zeroing them with the inner mask of ``W`` would
-        defeat the fill. Keep the outer mask (applied after ``N⁻¹``) and skip the inner one.
-
-        Only reached under ``GapTreatment.FILL``, where ``W`` is the plain inner-mask weight.
-        """
-        assert isinstance(self.W, WeightOperator)
-        return (self.H.T @ self.M @ self.W.weight @ self.F).reduce()
-
-    def covariance(self, weighting: WeightingConfig) -> AbstractLinearOperator:
-        """The noise covariance of the TOD, in the representation of the `weighting`."""
-        if weighting.diagonal_matrix:
-            return self.noise_model.white().covariance(self.tod_format.structure, self.sample_rate)
-        inverse = toeplitz_inverse_covariance(
-            self.noise_model,
-            self.tod_format.structure,
-            self.sample_rate,
-            weighting.correlation_length,
-        )
-        return inverse.banded_inverse(apodization_window(weighting.correlation_length))
 
     def diag_W(self) -> WeightOperator:
         """The weight of the tile under the white part of its noise, with its mask."""
@@ -523,20 +490,16 @@ def assemble_templates(
     return implicit, templates, shared
 
 
-def restrict_streams(
-    data: dict[str, Any], tod: Stokes, stokes: ValidStokesLiteral
-) -> tuple[dict[str, Any], Stokes]:
-    """A tile's sample data, noise fits and TOD, restricted to the streams `stokes`.
+def restrict_streams(data: dict[str, Any], stokes: ValidStokesLiteral) -> dict[str, Any]:
+    """The fields read for a tile, its sample data and noise fits restricted to the streams `stokes`.
 
     The reader may load more demodulated streams than the map has (see
     [`MapMakingConfig.read_stokes`][furax.mapmaking.config.MapMakingConfig.read_stokes]).
     """
+    tod = data[ReaderField.SAMPLE_DATA]
     index = jnp.array([tod.stokes.index(s) for s in stokes])
-
-    def select(x: Stokes) -> Stokes:
-        return Stokes.class_for(stokes).from_array(x.data[index])
-
-    data = {**data, ReaderField.SAMPLE_DATA: select(data[ReaderField.SAMPLE_DATA])}
+    restricted = Stokes.class_for(stokes).from_array(tod.data[index])
+    data = {**data, ReaderField.SAMPLE_DATA: restricted}
     if (fits := data.get(ReaderField.NOISE_MODEL_FITS)) is not None:
         data[ReaderField.NOISE_MODEL_FITS] = fits[index]  # one row per stream
-    return data, select(tod)
+    return data

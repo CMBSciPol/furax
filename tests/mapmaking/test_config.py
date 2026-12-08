@@ -209,16 +209,14 @@ def test_bilinear_pointing_rejects_nested_healpix():
         )
 
 
-@pytest.mark.parametrize('treatment', [GapTreatment.FILL, GapTreatment.NESTED])
-def test_correlated_gap_treatments_reject_detector_tiles(treatment: GapTreatment):
+def test_nested_gaps_reject_detector_tiles():
+    nested = GapsConfig(treatment=GapTreatment.NESTED)
     correlated = WeightingConfig(mode=WeightingMode.TOEPLITZ)
     with pytest.raises(ValueError, match='set detector_tile_size to 0'):
-        MapMakingConfig(weighting=correlated, gaps=GapsConfig(treatment=treatment))
-    MapMakingConfig(
-        weighting=correlated, gaps=GapsConfig(treatment=treatment), detector_tile_size=0
-    )
+        MapMakingConfig(weighting=correlated, gaps=nested)
+    MapMakingConfig(weighting=correlated, gaps=nested, detector_tile_size=0)
     # with diagonal weights, gaps need no special treatment
-    MapMakingConfig(gaps=GapsConfig(treatment=treatment), detector_tile_size=16)
+    MapMakingConfig(gaps=nested, detector_tile_size=16)
 
 
 def test_correlated_weight_works_with_the_defaults():
@@ -239,17 +237,6 @@ def test_correlated_weight_rejects_implicit_templates():
     MapMakingConfig(
         **options, templates=TemplatesConfig(spline_drift=SplineDriftConfig(explicit=True))
     )
-
-
-def test_correlated_weight_with_templates_rejects_gap_filling():
-    options = {
-        'weighting': WeightingConfig(mode=WeightingMode.TOEPLITZ),
-        'detector_tile_size': 0,  # gap treatments other than the mask need every detector
-        'templates': TemplatesConfig(hwp_synchronous=HWPSynchronousConfig(2, explicit=True)),
-    }
-    with pytest.raises(ValueError, match='mask, nested or explicit'):
-        MapMakingConfig(**options, gaps=GapsConfig(treatment=GapTreatment.FILL))
-    MapMakingConfig(**options, gaps=GapsConfig(treatment=GapTreatment.NESTED))
 
 
 @pytest.mark.parametrize(

@@ -14,13 +14,14 @@ from furax import (
     SymmetricBandToeplitzOperator,
     tree,
 )
-from furax.linalg import cg
+from furax.linalg import cg, eigvalsh
 
 from ._observation import HashedObservationMetadata
 from .noise import draw_stationary
 
 __all__ = [
     'fill_gaps_constrained',
+    'fill_gaps_pca',
     'generate_noise_realization',
     'interpolate_gaps',
 ]
@@ -177,6 +178,99 @@ def _interpolate_channel(x: Float[Array, ' n'], valid: Bool[Array, ' n']) -> Flo
     local = window_sum(jnp.where(valid, x, 0)) / jnp.maximum(counts, 1)
     fraction = ((t - before) / jnp.maximum(after - before, 1)).astype(x.dtype)
     return local[left] + fraction * (local[right] - local[left])
+
+
+def fill_gaps_pca(
+    x: Float[Array, '*streams detectors samples'],
+    valid: Bool[Array, '*#channels #samples'],
+    weights: Float[Array, '*#streams #detectors'],
+    *,
+    n_modes: int = 3,
+) -> Float[Array, '*streams detectors samples']:
+    r"""Fill flagged time samples with modes common to the detectors.
+
+    The procedure goes as follows:
+
+    1. Each detector is brought to a similar noise level using the provided weights, so that
+       noisier detectors do not dominate the mode search. Gaps are first interpolated linearly
+       with [`interpolate_gaps`][], and the mean of each detector is removed, giving the data $y$.
+    2. Common modes are extracted from the covariance $C = y y^\top$ between the detectors: the
+       modes $V$ are the `n_modes` eigenvectors of $C$ with the largest eigenvalues.
+    3. At each time sample, the amplitudes $a$ of the modes are fitted by least squares to the
+       valid detectors. The fill of a detector is its part of $V a$, scaled back to the units of
+       the data.
+    4. The residual after common-mode subtraction is interpolated linearly across the gaps and
+       added to the fill.
+
+    Correlations between detectors are exploited to fill the gaps of each one using data taken by
+    the others at the same time: common signals are still measured by the valid detectors. This
+    does not work for intervals where _all_ detectors are flagged simultaneously. There, the
+    amplitudes of the modes are interpolated across the interval, and the fill is close to linear
+    interpolation.
+
+    Unlike [`fill_gaps_constrained`][], the fill draws no noise realization: a flagged sample
+    only gets the common modes and a linearly interpolated component. In other words, there is no
+    attempt to reproduce the entire noise spectrum.
+
+    Args:
+        x: The time series to be filled.
+        valid: Validity mask, broadcastable to `x`.
+        weights: The inverse white noise variance of each detector. Only the relative weights of
+            detectors matter. A detector with zero weight is excluded and does not contribute to
+            the estimation of the common modes. Its gaps are filled by linear interpolation.
+        n_modes: The number of modes, fewer than the number of detectors: a flagged detector takes
+            its amplitudes from the others, which must be at least as many as the modes.
+
+    Returns:
+        `x` with its flagged samples replaced.
+
+    Raises:
+        ValueError: If `n_modes` is not between 1 and the number of detectors minus one.
+
+    Examples:
+        Fill a gap in one of ten detectors that see the same drift:
+
+        >>> drift = 10 * jnp.sin(jnp.arange(1000) / 20)
+        >>> x = drift + jax.random.normal(jax.random.key(0), (10, 1000))
+        >>> valid = jnp.ones((10, 1000), dtype=bool).at[3, 400:500].set(False)
+        >>> filled = fill_gaps_pca(x, valid, jnp.ones(10), n_modes=1)
+        >>> assert jnp.std(filled[3, 400:500] - drift[400:500]) < 1.5
+    """
+    if not 1 <= n_modes < x.shape[-2]:
+        raise ValueError(
+            f'n_modes must be between 1 and {x.shape[-2] - 1}, one less than the number of '
+            f'detectors, got {n_modes}'
+        )
+    valid = jnp.broadcast_to(valid, x.shape)
+
+    # step 1: y, the detectors at unit white noise, interpolated across their gaps and centered
+    w = jnp.sqrt(jnp.maximum(weights, 0))[..., None].astype(x.dtype)
+    u = valid & (w > 0)  # the samples that enter the modes
+    measured = u.any(axis=-2, keepdims=True)  # false where no detector measures, e.g. padding
+    n = jnp.maximum(measured.sum(axis=-1, keepdims=True), 1)
+    y = interpolate_gaps(w * x, u)
+    mean = jnp.sum(y, axis=-1, keepdims=True, where=measured) / n
+    y = jnp.where(measured, y - mean, 0)
+
+    # step 2: V, the leading eigenvectors of C = y yᵀ (eigh sorts the eigenvalues upwards)
+    C = y @ y.mT / n
+    V = jnp.linalg.eigh(C)[1][..., -n_modes:]
+
+    # step 3: a = (V_mᵀ V_m)⁻¹ V_mᵀ y_m at every sample t, where m are the detectors that u selects
+    gram = jnp.einsum('...dk,...dl,...dt->...tkl', V, V, u.astype(x.dtype))
+    proj = jnp.einsum('...dk,...dt->...tk', V, jnp.where(u, y, 0))
+    # the smallest eigenvalue is the smallest share of a mode that the detectors m hold. below a
+    # few percent, the fit would mostly amplify their noise, and the amplitudes are interpolated
+    # instead. the cutoff is arbitrary.
+    fitted = eigvalsh(gram)[..., 0] > 0.03
+    gram = jnp.where(fitted[..., None, None], gram, jnp.eye(n_modes, dtype=x.dtype))
+    a = jnp.linalg.solve(gram, proj[..., None])[..., 0].mT
+    a = interpolate_gaps(a, fitted[..., None, :])
+    # V a in the units of x; a detector out of the modes gets none, and is filled linearly in step 4
+    modes = jnp.where(u.any(axis=-1, keepdims=True), (mean + V @ a) / jnp.where(w > 0, w, 1), 0)
+
+    # step 4: what the modes leave in each detector is interpolated
+    return jnp.where(valid, x, modes + interpolate_gaps(x - modes, valid))
 
 
 def generate_noise_realization(

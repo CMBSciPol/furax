@@ -1,81 +1,235 @@
 """Noise spectrum estimation."""
 
+from functools import partial
+from typing import Any
+
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, ArrayLike, Bool, Float, Key
+import numpy as np
+from jaxtyping import Array, ArrayLike, Bool, Float, Int, Key
 
 from furax.core.utils import rfft_folds
 
 
-def padding_aware_welch(
-    tod: Array,
-    sample_padding: Array | int,
+def periodogram(
+    x: Float[Array, '*channels samples'],
     *,
-    fs: Array,
-    nperseg: int,
-    valid: Bool[Array, '*dets samples'] | None = None,
-) -> tuple[Array, Array]:
-    """Estimate a Welch PSD without averaging windows from a padded tail or over flagged samples.
+    fs: Float[ArrayLike, ''],
+    padding: tuple[Int[ArrayLike, '*#channels'], Int[ArrayLike, '*#channels']] = (0, 0),
+) -> tuple[Float[Array, ' freq'], Float[Array, '*channels freq']]:
+    r"""Compute the periodogram of `x` for each channel.
 
-    The segment length sets the number of frequency bins, so it is static and cannot depend on
-    `sample_padding`. When fewer than `nperseg` real samples are available, there is therefore no
-    all-real segment to average and the estimate falls back to the first one, padding included.
-    Keep `nperseg` at or below the real sample count to stay in the regime where this is exact.
+    The result is a one-sided PSD in units² per Hz (`scaling='density'` in SciPy) on a frequency
+    grid with spacing $f_s / N$, where $N$ is the length of the last axis of `x`.
 
-    With `valid`, a detector's estimate also leaves out every segment that contains a sample
-    flagged invalid, which is the maximum-likelihood estimate for segments that are independent.
-    A detector with no fully valid segment falls back to the segments of real samples, flagged
-    ones included.
+    To reduce spectral leakage in the case of a steep $1/f$ spectrum (typical of CMB data), the
+    function multiplies by a Hann window the differences of consecutive samples, then divides the
+    PSD by $4 \sin^2(\pi f / f_s)$ to undo the differencing. This removes a linear drift and
+    flattens the spectrum before the transform. The PSD at zero frequency is set to zero, since
+    differencing removes the DC level. This procedure prevents low-frequency power from leaking
+    into the knee and white regions, but biases the very lowest frequencies, as the window averages
+    the spectrum over a few $1 / T$ where the response varies, and the drift removed is part of the
+    noise: for $1/f$ noise the PSD at $1 / T$ is 25 to 50% low.
+
+    The padding of a channel is not cut off but left out of the window, as if zero-padded. JAX will
+    therefore reuse the compiled function as long as `x`'s is the same. Every channel thus keeps
+    the $N$ samples and the frequency grid of `x`, but it resolves only the duration $T$ set by its
+    padding, which is coarser than the grid: its PSD values less than $1/T$ apart are interpolated,
+    and therefore correlated over about $N / (T f_s)$ neighbours. It is advised to average them in
+    bins at least $1 / T$ wide (see [`bin_periodogram`][]).
+
+    The samples within the window are all used as they are. Fill the gaps beforehand, for instance
+    with [`interpolate_gaps`][] or [`fill_gaps_pca`][]. A fill without noise roughly lowers the
+    white part of the PSD by the valid share of the window, given by [`window_valid_fraction`][].
 
     Args:
-        tod: Time-ordered data with detector and sample axes.
-        sample_padding: Number of padded samples at the end of the sample axis.
-        fs: Sampling frequency.
-        nperseg: Number of samples per Welch segment, clipped to the buffer length.
-        valid: Whether each sample is valid, with the shape of `tod`, or `None` to keep them all.
+        x: The measured time series. The periodogram is taken along the last axis.
+        fs: The sample rate in Hz.
+        padding: The number of padded samples `(before, after)` the window of each channel, each
+            broadcastable to the channels of `x`.
 
     Returns:
-        The sample frequencies and power spectral density.
+        The frequencies and the PSD of each channel.
+
+    Examples:
+        Two channels of unit white noise at 10 Hz, the second padded after 600 samples:
+
+        >>> x = jax.random.normal(jax.random.key(0), (2, 1000))
+        >>> f, psd = periodogram(x, fs=10.0, padding=(0, jnp.array([0, 400])))
+        >>> f.shape, psd.shape
+        ((501,), (2, 501))
+
+        Both PSDs are flat at the white level $2 \sigma^2 / f_s = 0.2$:
+
+        >>> jnp.mean(psd[:, 1:], axis=-1).round(1)
+        Array([0.2, 0.2], dtype=float32)
     """
-    input_samples = tod.shape[-1]
-    nperseg = min(nperseg, input_samples)
+    n_samples = x.shape[-1]
+    taper = _hann_taper_of_differences(padding, n_samples, x.dtype)
 
-    noverlap = nperseg // 2
-    frequencies, _, spectrum = jax.scipy.signal.stft(
-        tod,
-        fs=fs,
-        nperseg=nperseg,
-        noverlap=noverlap,
-        detrend='constant',  # ty: ignore[invalid-argument-type]
-        boundary=None,
-        padded=False,
-    )
-    periodograms = jnp.real(jnp.conjugate(spectrum) * spectrum)
-    window = (jnp.ones(1) if nperseg == 1 else jnp.hanning(nperseg + 1)[:-1]).astype(tod.dtype)
-    density_scale = window.sum() ** 2 / (fs * jnp.sum(window**2))
-    periodograms *= density_scale
-    end = None if nperseg % 2 else -1
-    periodograms = periodograms.at[..., 1:end, :].mul(2)
+    # a trailing zero keeps n_samples entries, so the frequencies are those of the TOD
+    differences = jnp.diff(x, axis=-1, append=x[..., -1:])
+    weight = _positive(jnp.sum(taper, -1, keepdims=True))
+    mean = jnp.sum(taper * differences, -1, keepdims=True) / weight
+    spectrum = jnp.fft.rfft(taper * (differences - mean), axis=-1)
+    f = jnp.fft.rfftfreq(n_samples, 1 / fs).astype(x.dtype)
+    folds = rfft_folds(n_samples, f.size).astype(x.dtype)
+    power = _positive(jnp.sum(taper**2, -1, keepdims=True))
+    psd = folds * jnp.abs(spectrum) ** 2 / (fs * power)
+    response = 4 * jnp.sin(jnp.pi * f / fs) ** 2
+    psd = jnp.where(f > 0, psd / jnp.where(f > 0, response, 1), 0)
+    return f, psd
 
-    step = nperseg - noverlap
-    real_samples = input_samples - sample_padding
-    n_valid = jnp.maximum(1, 1 + (real_samples - nperseg) // step)
-    segments = jnp.arange(periodograms.shape[-1])
-    real = segments < n_valid  # (segments,)
-    if valid is not None:
-        # a segment is clean when no sample in [start, start + nperseg) is flagged
-        flagged = jnp.cumsum(~valid, axis=-1, dtype=jnp.int32)
-        flagged = jnp.concatenate([jnp.zeros_like(flagged[..., :1]), flagged], axis=-1)
-        starts = segments * step
-        clean = flagged[..., starts + nperseg] == flagged[..., starts]  # (*dets, segments)
-        keep = real & clean
-        # a detector without a clean segment keeps all the real ones
-        keep = jnp.where(keep.any(axis=-1, keepdims=True), keep, real)
-    else:
-        keep = jnp.broadcast_to(real, periodograms.shape[:-2] + real.shape)
-    count = keep.sum(axis=-1, keepdims=True)
-    psd = jnp.sum(jnp.where(keep[..., None, :], periodograms, 0), axis=-1) / count
-    return frequencies, psd
+
+def window_valid_fraction(
+    gaps: Bool[Array, '*channels samples'],
+    *,
+    padding: tuple[Int[ArrayLike, '*#channels'], Int[ArrayLike, '*#channels']] = (0, 0),
+) -> Float[Array, '*channels']:
+    """The share of the white noise of each channel that its valid samples hold, in the window.
+
+    A fill of the gaps without noise lowers the white part of the [`periodogram`][] by this factor.
+
+    Args:
+        gaps: Whether each sample is a gap, the samples on the last axis. Samples outside the
+            window are ignored.
+        padding: The number of padded samples `(before, after)` the window of each channel, each
+            broadcastable to the channels of `gaps`.
+
+    Returns:
+        The share of each channel, 0 for a channel whose window is all gaps.
+
+    Examples:
+        One channel with the middle fifth of its window flagged, which holds half the weight of
+        the squared Hann window:
+
+        >>> gaps = jnp.zeros(1000, bool).at[400:600].set(True)
+        >>> window_valid_fraction(gaps).round(2)
+        Array(0.5, dtype=float32)
+    """
+    taper = _hann_taper_of_differences(padding, gaps.shape[-1], jnp.result_type(float))
+    valid = (~gaps).astype(taper.dtype)
+    # difference t holds the white noise of samples t and t + 1, half of it each
+    shares = (valid + jnp.roll(valid, -1, axis=-1)) / 2
+    return jnp.sum(taper**2 * shares, -1) / _positive(jnp.sum(taper**2, -1))
+
+
+def _hann_taper_of_differences(
+    padding: tuple[Int[ArrayLike, '*#channels'], Int[ArrayLike, '*#channels']],
+    n_samples: int,
+    dtype: Any,
+) -> Float[Array, '*#channels samples']:
+    """The Hann taper of the differences of each channel; difference t is of samples t and t + 1."""
+    before, after = (jnp.asarray(p)[..., None] for p in padding)
+    first, last = before, n_samples - 1 - after
+    t = jnp.arange(n_samples)
+    span = jnp.maximum(last - first, 1)  # the number of differences in the window
+    inside = (t >= first) & (t < last)
+    return jnp.where(inside, jnp.sin(jnp.pi * (t - first + 0.5) / span) ** 2, 0).astype(dtype)
+
+
+def _positive(x: Float[ArrayLike, '*shape']) -> Float[Array, '*shape']:
+    """`x`, or 1 where it is 0, as over an empty window or a window of gaps only."""
+    x = jnp.asarray(x)
+    return jnp.where(x > 0, x, 1)
+
+
+def bin_periodogram(
+    f: Float[Array, ' freq'],
+    psd: Float[Array, '*channels freq'],
+    *,
+    duration: Float[ArrayLike, '*#channels'] | None = None,
+    keep: Bool[Array, '*#channels freq'] | None = None,
+) -> tuple[
+    Float[Array, '*channels bins'], Float[Array, '*channels bins'], Float[Array, '*channels bins']
+]:
+    r"""Average the PSD of each channel in bins of frequency.
+
+    With $T$ the `duration` of the window of a channel, the bins are one frequency resolution
+    $1 / T$ wide up to $100 / T$, and 1% wide in frequency above: about a thousand bins whatever
+    the length of the TOD. A smooth spectrum, such as a power law, varies little across one bin,
+    while the variance of a bin average is that of one ordinate divided by the number of
+    independent ordinates it holds.
+
+    A periodogram of a padded TOD samples the spectrum more finely than $1 / T$, with correlated
+    ordinates. The bins are set on the resolution of each channel, and the weight of a bin is the
+    number of independent ordinates it holds: the count of its kept ordinates times the ratio of
+    their spacing to $1 / T$. Ordinates below half a resolution, which only a padded TOD has, are
+    left out, as is the zero frequency.
+
+    A bin without kept ordinates has zero weight and a zero PSD. Its frequency is the mean of the
+    frequencies in its band, or the highest frequency for the top bins of a padded TOD, which
+    hold none.
+
+    Args:
+        f: The frequencies in Hz.
+        psd: The PSD of each channel at the frequencies `f`.
+        duration: The duration in seconds of the window of each channel. If `None`, $1 / f_1$.
+        keep: Whether each ordinate is averaged, broadcastable to the PSD. If `None`, all are.
+
+    Returns:
+        The mean frequency, the mean PSD and the weight of each bin, the bins on the last axis.
+        All channels have the same number of bins.
+
+    Examples:
+        Unit white noise at 10 Hz, of 100 000 samples, binned in 725 bins instead of 50 001
+        frequencies:
+
+        >>> x = jax.random.normal(jax.random.key(0), (2, 100_000))
+        >>> f, psd, weight = bin_periodogram(*periodogram(x, fs=10.0))
+        >>> f.shape
+        (2, 725)
+
+        A bin near 2 Hz is 1% wide and holds about 200 independent ordinates:
+
+        >>> i = jnp.argmin(jnp.abs(f[0] - 2.0))
+        >>> weight[0, i].round()
+        Array(199., dtype=float32)
+
+        The bins are flat at the white level $2 \sigma^2 / f_s = 0.2$:
+
+        >>> jnp.mean(psd[:, 1:], axis=-1).round(1)
+        Array([0.2, 0.2], dtype=float32)
+    """
+    duration = 1 / f[1] if duration is None else duration
+    keep = jnp.ones(f.shape, dtype=bool) if keep is None else keep
+    return _bin_channel(f, psd, keep, duration)
+
+
+# Bins one frequency resolution wide up to this many resolutions,
+_LINEAR_BINS = 100
+# then of this relative width, across which a power law of index 3 varies by 3%
+_BIN_WIDTH = 0.01
+
+
+@partial(jnp.vectorize, signature='(n),(n),(n),()->(k),(k),(k)')
+def _bin_channel(
+    f: Float[Array, ' freq'],
+    psd: Float[Array, ' freq'],
+    keep: Bool[Array, ' freq'],
+    duration: Float[Array, ''],
+) -> tuple[Float[Array, ' bins'], Float[Array, ' bins'], Float[Array, ' bins']]:
+    """The bins of [`bin_periodogram`][] for one channel."""
+    # a transform no longer than the duration has the most bins
+    n_bins = int(_bin_index(np.float64(f.size - 1), np)) + 1
+    bins = jnp.minimum(_bin_index(f * duration, jnp), n_bins - 1)  # if rounding lifts the last
+    keep = keep & (bins > 0)
+
+    def total(x):
+        return jax.ops.segment_sum(x, bins, n_bins)
+
+    count = total(keep.astype(f.dtype))
+    psd_bin = total(jnp.where(keep, psd, 0)) / jnp.maximum(count, 1)
+    f_weight = jnp.where(count[bins] > 0, keep, 1).astype(f.dtype)
+    f_count = total(f_weight)
+    f_bin = jnp.where(f_count > 0, total(f_weight * f) / jnp.maximum(f_count, 1), f[-1])
+    return f_bin, psd_bin, count * f[1] * duration
+
+
+def _bin_index(u: Any, xp: Any) -> Any:
+    """Return the bin of the frequency `u`, in units of the resolution, with `xp` numpy or jnp."""
+    steps = xp.floor(xp.log(xp.maximum(u, _LINEAR_BINS) / _LINEAR_BINS) / np.log1p(_BIN_WIDTH))
+    return xp.where(u < _LINEAR_BINS, xp.round(u), _LINEAR_BINS + steps).astype(int)
 
 
 def draw_stationary(

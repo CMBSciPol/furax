@@ -12,7 +12,7 @@ from furax.tree import normal_like
 
 from ..config import NoiseFitConfig
 from ._base import NoiseModel
-from .spectrum import variance_per_sample
+from .spectrum import _positive, variance_per_sample
 
 
 @jax.tree_util.register_dataclass
@@ -89,18 +89,22 @@ class WhiteNoiseModel(NoiseModel):
         psd: Float[Array, '*channels freq'],
         *,
         keep: Bool[Array, ' freq'] | None = None,
+        valid_fraction: Float[ArrayLike, '*#channels'] = 1.0,
         config: NoiseFitConfig | None = None,
     ) -> Self:
-        """The white level of each channel, from its PSD.
+        r"""The white level of each channel, from its PSD.
 
         The level is the square root of the mean of the PSD over the kept frequencies above
-        `config.high_freq_nyquist` of the Nyquist frequency, the highest frequency of `f`.
+        `config.high_freq_nyquist` of the Nyquist frequency, the highest frequency of the
+        periodogram, divided by `valid_fraction`: the PSD of gaps filled without noise lacks their
+        share of the white noise.
 
         Args:
-            f: The frequencies of the PSD, in Hz, as
-                [`padding_aware_welch`][furax.mapmaking.noise.padding_aware_welch] returns them.
-            psd: The PSD of each channel, the frequencies last.
+            f: The frequencies in Hz.
+            psd: The PSD of each channel at the frequencies `f`.
             keep: Whether each frequency enters the fit; `None` keeps them all.
+            valid_fraction: The factor by which filling the gaps without noise lowered the white
+                part of the PSD of each channel.
             config: Fit options.
         """
         config = config or NoiseFitConfig()
@@ -108,7 +112,8 @@ class WhiteNoiseModel(NoiseModel):
         threshold = f[-1] * config.high_freq_nyquist
         flat = psd.reshape(-1, f.size)
         sigma = jax.vmap(lambda p: _approximate_white_noise(f, p, keep, threshold))(flat)
-        return cls(sigma.reshape(psd.shape[:-1]))
+        rho = _positive(jnp.asarray(valid_fraction, psd.dtype))
+        return cls(sigma.reshape(psd.shape[:-1]) / jnp.sqrt(rho))
 
     def _variance(self, sample_rate: Float[ArrayLike, '']) -> Float[Array, '*channels']:
         """The variance of each channel per sample, at `sample_rate`."""

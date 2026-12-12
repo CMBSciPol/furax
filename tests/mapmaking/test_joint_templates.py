@@ -22,7 +22,6 @@ from furax.mapmaking.config import (
     GapTreatment,
     HWPSynchronousConfig,
     MapMakingConfig,
-    NoiseFitConfig,
     NoiseSource,
     SolverConfig,
     SotodlibConfig,
@@ -47,7 +46,7 @@ from tests.mapmaking.helpers import (
 
 def _config(templates: TemplatesConfig | None) -> MapMakingConfig:
     return healpix_config(
-        weighting=WeightingConfig(mode=WeightingMode.DIAGONAL, fitting=NoiseFitConfig(nperseg=256)),
+        weighting=WeightingConfig(mode=WeightingMode.DIAGONAL),
         templates=templates,
         # keep every observed pixel so the map comparisons below are meaningful
         hits_cut=0.0,

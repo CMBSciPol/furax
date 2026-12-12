@@ -24,8 +24,7 @@ class NoiseModel(ABC):
     of the sampling. The operators and draws on a TOD therefore need its sample rate $f_s$.
 
     The model does not choose how its covariance is represented on a TOD: the diagonal operators
-    of its [`white`][] model, or the banded ones of
-    [`toeplitz_inverse_covariance`][furax.mapmaking.noise.toeplitz_inverse_covariance], are built
+    of its [`white`][] model, or the banded ones of [`toeplitz_inverse_covariance`][], are built
     from it.
 
     A model describes each channel of a TOD, all its axes but the last, the samples: a detector,

@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
-from furax.mapmaking.noise import WhiteNoiseModel, padding_aware_welch
+from furax.mapmaking.noise import WhiteNoiseModel, periodogram
 
 
 class TestWhiteNoiseModel:
@@ -36,8 +36,7 @@ def test_fit_recovers_sigma_from_a_draw(lead):
     sigma = jnp.linspace(1.0, 2.0, 3) * jnp.ones(lead)
     structure = jax.ShapeDtypeStruct((*lead, 2**14), jnp.float64)
     samples = WhiteNoiseModel(sigma).draw(jax.random.key(0), structure, 10.0)
-    f, psd = padding_aware_welch(samples, 0, fs=jnp.array(10.0), nperseg=2048)
-    model = WhiteNoiseModel.fit(f, psd)
+    model = WhiteNoiseModel.fit(*periodogram(samples, fs=10.0))
     assert_allclose(model.sigma, sigma, rtol=0.02)
 
 
@@ -46,3 +45,14 @@ def test_fit_leaves_out_the_frequencies_not_kept():
     psd = jnp.where((f > 2.0) & (f < 3.0), 100.0, 4.0)[None]  # a line on a white level of 2
     keep = (f <= 2.0) | (f >= 3.0)
     assert_allclose(WhiteNoiseModel.fit(f, psd, keep=keep).sigma, [2.0])
+
+
+def test_fit_divides_out_the_valid_fraction():
+    # gaps filled without noise lower the white level by the valid fraction
+    f = jnp.linspace(0.0, 5.0, 101)
+    psd = jnp.full((2, f.size), 4.0) * jnp.array([[1.0], [0.25]])
+    fraction = jnp.array([1.0, 0.25])
+    assert_allclose(
+        WhiteNoiseModel.fit(f, psd, valid_fraction=fraction).sigma,
+        [2.0, 2.0],
+    )

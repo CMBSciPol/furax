@@ -256,7 +256,7 @@ class FakeGroundObservation(FakeObservation, AbstractGroundObservation[None]):
         n = self._n_dets
         return OneOverFNoiseModel(
             sigma=jnp.ones(n),
-            alpha=-jnp.ones(n),
+            alpha=jnp.ones(n),
             fk=0.1 * jnp.ones(n),
             f0=1e-3 * jnp.ones(n),
         )

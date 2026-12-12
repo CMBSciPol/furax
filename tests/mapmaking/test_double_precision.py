@@ -95,7 +95,7 @@ def test_float32_tod_accumulates_like_float64(detector_tile_size: int) -> None:
     observations = [FakeLazyObservation(n_dets=7)]
     config = healpix_config(
         nside=8,
-        weighting=WeightingConfig(fitting=NoiseFitConfig(nperseg=256)),
+        weighting=WeightingConfig(),
         detector_tile_size=detector_tile_size,
     )
     maker = MultiObservationMapMaker(config).prepare(observations)
@@ -121,7 +121,7 @@ def _check_float32_run() -> None:
     """A tiny run under `double_precision=False` completes with float32 outputs."""
     config = healpix_config(
         nside=8,
-        weighting=WeightingConfig(fitting=NoiseFitConfig(nperseg=256, mask_hwp_harmonics=False)),
+        weighting=WeightingConfig(fitting=NoiseFitConfig(mask_hwp_harmonics=False)),
         double_precision=False,
         scanning_mask=False,
         sample_mask=False,

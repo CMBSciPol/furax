@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `toeplitz_inverse_covariance` builds the banded Toeplitz inverse covariance of any noise model from its PSD (#531)
 - `SymmetricBandToeplitzOperator.banded_inverse` approximates the inverse of the operator with the same band (#531)
 - `interpolate_gaps` replaces the flagged samples of a TOD by linear interpolation (#558)
+- `fill_gaps_pca` fills the flagged samples of a TOD with the modes common to the detectors (#547)
 
 ### Changed
 

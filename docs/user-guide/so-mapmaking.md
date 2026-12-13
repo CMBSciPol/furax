@@ -23,6 +23,11 @@ furax-so-map --init-config init.yaml --proc-config proc.yaml \
   one optional. Each observation is loaded and preprocessed through them when the mapmaker reads it.
 - The observations are given with `--obsid` or `--obsids-file`, one id per line. Obsids are
   deduplicated.
+- `--query` selects the observations of the obsdb of the context with an SQL condition on its
+  columns, e.g. `--query 'timestamp > 1742000000 and el_center > 45 and pwv_mean < 2'`, and
+  `--tag` by their tags, `--tag planet=0` for those without the `planet` tag. Given with `--obsid`
+  or `--obsids-file`, they select among those observations. `--exclude-obsids-file` leaves out
+  the observations it lists.
 - `--wafer` and `--band` select the detectors. `--wafer` selects wafer slots (`--wafer ws0
   ws1`), every wafer by default; a missing wafer is skipped. The selected wafers of an observation are
   joined into one observation, so that focal plane models (T2P field for example) can be fitted on
@@ -34,7 +39,9 @@ The output directory records the state of the run in `status.json`: `running` fr
 then `done` once every product is written, or `failed`, with the error. A run killed by a signal,
 e.g. at its time limit, stays `running`. The mapmaking config, the provenance and the logs, one
 `furax-so-map.rank<N>.log` per process, are written at the start, so that a run that does not
-finish leaves them behind. `furax-so-map` refuses a directory that holds the output of an earlier
+finish leaves them behind. So is `obsids.txt`, the ids of the observations the run selects, one
+per line: `--obsids-file` takes it back to repeat the selection of a `--query` once the obsdb has
+grown. `furax-so-map` refuses a directory that holds the output of an earlier
 run, unless given `--overwrite`, which deletes the files of that run first. Other files, such as
 the output of a batch scheduler, are kept.
 

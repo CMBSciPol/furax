@@ -127,19 +127,66 @@ def detector_selection(wafer: str | list[str] | None, band: str | None) -> Detec
     return det_select
 
 
-def resolve_obsids(obsid: list[str] | None, obsids_file: Path | None) -> list[str]:
-    """The observation ids given on the command line, or else in the file, one per line.
+def resolve_obsids(
+    obsid: list[str] | None,
+    obsids_file: Path | None,
+    *,
+    query: str | None = None,
+    tag: list[str] | None = None,
+    exclude_obsids_file: Path | None = None,
+    init_config: Path | None = None,
+) -> list[str]:
+    """The observation ids to map, from the command line, a file or the obsdb.
 
-    An id given more than once is kept once, at its first position: an observation listed twice
-    would otherwise enter the map twice.
+    The ids are those of `obsid`, or else of `obsids_file`. A `query` or `tag` selects the
+    observations of the obsdb that match them, among those ids if any are given. An id given more
+    than once is kept once, at its first position: an observation listed twice would otherwise
+    enter the map twice.
+
+    Args:
+        obsid: Observation ids.
+        obsids_file: Text file with one observation id per line.
+        query: Condition on the columns of the obsdb, in SQL, e.g. `el_center > 45`.
+        tag: Tags of the obsdb the observations have (`name=1`) or not (`name=0`).
+        exclude_obsids_file: Text file of the observation ids to leave out, one per line.
+        init_config: Preprocessing config, whose context gives the obsdb; required with `query` or
+            `tag`.
     """
     if obsid:
         obsids = obsid
     elif obsids_file is not None:
-        obsids = [line.strip() for line in obsids_file.read_text().splitlines() if line.strip()]
+        obsids = _read_obsids(obsids_file)
     else:
-        obsids = []
-    return list(dict.fromkeys(obsids))
+        obsids = None
+    if query is not None or tag:
+        assert init_config is not None
+        matched = _query_obsdb(init_config, query, tag)
+        if obsids is None:
+            obsids = matched
+        else:
+            matched_set = set(matched)
+            obsids = [o for o in obsids if o in matched_set]
+    excluded = set(_read_obsids(exclude_obsids_file)) if exclude_obsids_file else set()
+    return [o for o in dict.fromkeys(obsids or []) if o not in excluded]
+
+
+def _read_obsids(path: Path) -> list[str]:
+    return [line.strip() for line in path.read_text().splitlines() if line.strip()]
+
+
+def _query_obsdb(init_config: Path, query: str | None, tag: list[str] | None) -> list[str]:
+    """The ids of the observations of the obsdb that match `query` and `tag`, sorted."""
+    # Deferred: sotodlib is slow to import, which the CLI parse path does not need
+    from sotodlib.core import Context
+
+    _, context_file = pp.context_file(init_config)
+    obsdb = Context(context_file.as_posix(), load_list=['obsdb']).obsdb
+    if obsdb is None:
+        raise ValueError(f'The context {context_file} has no obsdb to query')
+    records = obsdb.query(query or '1', tags=tag)
+    obsids = [str(obs_id) for obs_id in records['obs_id']]
+    logger.info(f'The obsdb query selects {len(obsids)} observations')
+    return obsids
 
 
 def preproc_observations(

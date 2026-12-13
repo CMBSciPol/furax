@@ -2,6 +2,8 @@ import logging
 from pathlib import Path
 
 import pytest
+import yaml
+from sotodlib.core import metadata
 
 from so_mapmaking.util import (
     EarlyRecords,
@@ -116,6 +118,57 @@ def test_resolve_obsids_keeps_each_id_once(tmp_path, from_file: bool) -> None:
     else:
         resolved = resolve_obsids(obsids, None)
     assert resolved == ['obs_2', 'obs_1', 'obs_3']
+
+
+@pytest.fixture
+def obsdb_config(tmp_path) -> Path:
+    """A preprocessing config whose obsdb holds three observations, `obs_b` tagged `planet`."""
+    obsdb = metadata.ObsDb()
+    obsdb.add_obs_columns(['timestamp float', 'el_center float'])
+    for obs_id, timestamp, el_center in [('obs_c', 3, 50), ('obs_a', 1, 40), ('obs_b', 2, 60)]:
+        tags = ['planet'] if obs_id == 'obs_b' else []
+        obsdb.update_obs(obs_id, {'timestamp': timestamp, 'el_center': el_center}, tags=tags)
+    obsdb.to_file((tmp_path / 'obsdb.sqlite').as_posix())
+    context = {'tags': {}, 'obsdb': (tmp_path / 'obsdb.sqlite').as_posix(), 'metadata': []}
+    (tmp_path / 'context.yaml').write_text(yaml.safe_dump(context))
+    config = tmp_path / 'config.yaml'
+    config.write_text(yaml.safe_dump({'context_file': (tmp_path / 'context.yaml').as_posix()}))
+    return config
+
+
+@pytest.mark.parametrize(
+    ('query', 'tag', 'expected'),
+    [
+        ('el_center > 45', None, ['obs_b', 'obs_c']),
+        ('timestamp > 1.5 and timestamp < 2.5', None, ['obs_b']),
+        (None, ['planet=1'], ['obs_b']),
+        (None, ['planet=0'], ['obs_a', 'obs_c']),
+        ('el_center > 45', ['planet=0'], ['obs_c']),
+    ],
+)
+def test_resolve_obsids_queries_the_obsdb(
+    obsdb_config: Path, query: str | None, tag: list[str] | None, expected: list[str]
+) -> None:
+    assert resolve_obsids(None, None, query=query, tag=tag, init_config=obsdb_config) == expected
+
+
+def test_resolve_obsids_queries_among_the_given_ids(obsdb_config: Path) -> None:
+    given = ['obs_c', 'obs_missing', 'obs_a', 'obs_b']
+    resolved = resolve_obsids(given, None, query='el_center > 45', init_config=obsdb_config)
+    assert resolved == ['obs_c', 'obs_b']
+
+
+@pytest.mark.parametrize('query', [None, 'el_center > 0'])
+def test_resolve_obsids_leaves_out_the_excluded_ids(
+    tmp_path, obsdb_config: Path, query: str | None
+) -> None:
+    excluded = tmp_path / 'excluded.txt'
+    excluded.write_text('obs_b\nobs_missing\n')
+    given = ['obs_c', 'obs_b', 'obs_a']
+    resolved = resolve_obsids(
+        given, None, query=query, exclude_obsids_file=excluded, init_config=obsdb_config
+    )
+    assert resolved == ['obs_c', 'obs_a']
 
 
 @pytest.mark.parametrize(

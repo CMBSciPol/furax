@@ -36,6 +36,9 @@ def fill(
     proc_config: Path | None = None,
     obsid: list[str] | None = None,
     obsids_file: Path | None = None,
+    query: str | None = None,
+    tag: list[str] | None = None,
+    exclude_obsids_file: Path | None = None,
     mapmaking_config: Path | None = None,
     wafer: Annotated[
         tuple[Wafer, ...] | None, Parameter(consume_multiple=True, negative_iterable='')
@@ -58,6 +61,12 @@ def fill(
         proc_config: Optional second-layer preprocessing config file.
         obsid: Observation id(s) to cache.
         obsids_file: Text file with one obsid per line.
+        query: Select the observations of the obsdb that match this SQL condition on its columns,
+            e.g. `'timestamp > 1742000000 and el_center > 45 and pwv_mean < 2'`, among those of
+            `obsid` or `obsids_file` if given.
+        tag: Select the observations of the obsdb that have this tag (`--tag name=1`) or not
+            (`--tag name=0`), among those of `obsid` or `obsids_file` if given.
+        exclude_obsids_file: Text file of the obsids to leave out, one per line.
         mapmaking_config: Mapmaking config file, of which only the sotodlib section matters.
         wafer: Wafer slots to cache, every wafer of an observation by default.
         band: Wafer bandpass to cache.
@@ -71,7 +80,14 @@ def fill(
     from furax.mapmaking import MapMakingConfig
 
     setup_logger(loglevel, log_path)
-    obsids = resolve_obsids(obsid, obsids_file)
+    obsids = resolve_obsids(
+        obsid,
+        obsids_file,
+        query=query,
+        tag=tag,
+        exclude_obsids_file=exclude_obsids_file,
+        init_config=init_config,
+    )
     if not obsids:
         logger.warning('No observations to cache')
         return

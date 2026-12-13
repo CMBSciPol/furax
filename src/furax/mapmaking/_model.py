@@ -1,4 +1,3 @@
-import functools
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, Self
 
@@ -30,12 +29,14 @@ from .config import (
     TemplatesConfig,
     WeightingMode,
 )
+from .gap_filling import fill_gaps_pca, interpolate_gaps
 from .noise import (
     NoiseModel,
     OneOverFNoiseModel,
     WhiteNoiseModel,
-    padding_aware_welch,
+    periodogram,
     toeplitz_inverse_covariance,
+    window_valid_fraction,
 )
 from .templates import TemplateOperator, build_templates
 from .templates.gram import BlockGram, factor, template_gram
@@ -112,31 +113,15 @@ class TileModel:
         tod_format = _tod_format(H)
         mask = _sample_mask(data, config) & use
         n_detectors, n_samples = real_extent(padding, mask.shape)
-        # a padding tile or a failed observation has no detectors to drop
-        n_detectors = jnp.where(use, n_detectors, 0)
-        over_flagged = _over_flagged(mask, n_detectors, n_samples, config.gaps.max_flagged_fraction)
-        over_gap_budget = jnp.zeros_like(over_flagged)
-        if gaps is not None:
-            kept = mask & ~over_flagged[:, None]
-            over_gap_budget = ~over_flagged & (gaps.counts(kept, n_samples) > gaps.budget)
-        valid_detectors = ~(over_flagged | over_gap_budget)[:, None]
-        M = _mask_projector(mask, valid_detectors, tod_format=tod_format)
-        noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples)
-        white = noise_model.white().inverse_covariance(tod_format.structure, sample_rate)
-        if config.weighting.diagonal_matrix:
-            Ninv = white
-        else:
-            Ninv = toeplitz_inverse_covariance(
-                noise_model, tod_format.structure, sample_rate, config.weighting.correlation_length
-            )
-        W: WeightOperator | NestedWeightOperator
-        if config.gap_treatment == GapTreatment.NESTED:
-            # Nested treatment => correlated weight (Toeplitz)
-            assert isinstance(Ninv, SymmetricBandToeplitzOperator)
-            W = NestedWeightOperator.create(Ninv, M, config.gaps.nested, white)
-        else:
-            # Plain masked weight (exact with diagonal W, explicit gap treatment possible)
-            W = WeightOperator.create(Ninv, M)
+        over_flagged, over_gap_budget = _dropped_detectors(
+            mask, n_detectors, n_samples, use, config, gaps
+        )
+        kept = ~(over_flagged | over_gap_budget)
+        # a per-sample mask (det, samp) broadcasts right-aligned over the leading Stokes axis of a
+        # demodulated TOD (stokes, det, samp)
+        M = MaskOperator.from_boolean_mask(mask & kept[:, None], in_structure=tod_format.structure)
+        noise_model, sample_rate = _noise_model(data, config, tod_format, n_samples, mask, kept)
+        W = _weight_operator(noise_model, M, config, tod_format, sample_rate)
         F = (
             PommeProjectionOperator(config.pomme_tau, in_structure=tod_format.structure)
             if config.pomme_tau is not None
@@ -230,11 +215,15 @@ def _noise_model(
     data: Any,
     config: MapMakingConfig,
     tod_format: TODFormat,
-    n_samples: Int[Array, ''] | int | None = None,
+    n_samples: Int[Array, ''],
+    valid: Bool[Array, 'det samp'],
+    kept: Bool[Array, ' det'],
 ) -> tuple[PyTree[NoiseModel], Array]:
-    """The noise model and the sample rate of a tile.
+    """The noise model and the sample rate of a tile, given its fields.
 
-    The samples past the first `n_samples`, padding, are left out of a fit; all count without it.
+    A fitted model ignores the samples past `n_samples`, which pad the TOD, and fills those that
+    are not `valid` as `NoiseFitConfig.fill` says. The detectors not `kept` do not change the fit
+    of the others.
     """
     fs = _sample_rate(data[ReaderField.TIMESTAMPS])
     # One noise model covers every stream of a demodulated TOD: its per-detector parameters carry
@@ -246,32 +235,61 @@ def _noise_model(
     )
     if config.weighting.mode == WeightingMode.IDENTITY:
         return WhiteNoiseModel.from_std(jnp.ones(lead, dtype=tod_format.dtype), fs), fs
-    if config.weighting.source == NoiseSource.FIT:
-        fit_config = config.weighting.fitting
-        noise_model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
-        fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
-
-        nsamp = tod_format.n_samples
-        samples = tod_format.as_array(data[ReaderField.SAMPLE_DATA]).reshape(-1, nsamp)
-        sample_padding = 0 if n_samples is None else nsamp - n_samples
-        # the segments that hold a flagged sample are left out of the estimate, for every stream
-        valid = jnp.broadcast_to(_sample_mask(data, config), (*lead, nsamp)).reshape(-1, nsamp)
-        f, psd = padding_aware_welch(
-            samples,
-            sample_padding,
-            fs=fs,
-            nperseg=fit_config.nperseg,
-            valid=valid,
-        )
-        keep = _fit_frequencies(f, fs, fhwp, fit_config)
-        psd = psd.reshape(*lead, f.size)
-        noise_model = noise_model_class.fit(f, psd, keep=keep, config=fit_config)
-    else:
+    if config.weighting.source != NoiseSource.FIT:
         fits = data[ReaderField.NOISE_MODEL_FITS]  # (*lead, 4), already a plain array
         noise_model = OneOverFNoiseModel(*jnp.moveaxis(fits, -1, 0))
-        if config.binned:
-            noise_model = noise_model.white()
-    return noise_model, fs
+        return (noise_model.white() if config.binned else noise_model), fs
+
+    fit_config = config.weighting.fitting
+    shape = (*lead, tod_format.n_samples)
+    samples = tod_format.as_array(data[ReaderField.SAMPLE_DATA]).reshape(shape)
+    # the flags of a detector apply to its streams
+    valid = jnp.broadcast_to(valid, shape)
+    padding = (0, tod_format.n_samples - n_samples)
+    if fit_config.fill is None:
+        # the flagged samples hold data, with their share of the white noise
+        f, psd, in_window = periodogram(samples, fs=fs, padding=padding)
+        fraction = 1.0
+    else:
+        # without noise: the fits divide out the share of the white noise the gaps lack
+        f, psd, in_window = periodogram(interpolate_gaps(samples, valid), fs=fs, padding=padding)
+        fraction = window_valid_fraction(~valid, padding=padding)
+    fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
+    keep = in_window & _fit_frequencies(f, fs, fhwp, fit_config)
+    if fit_config.fill == 'pca':
+        # the modes weight the detectors by their inverse white variance, from the linear fill;
+        # a detector of zero level, or not kept, is left out of the modes
+        white = WhiteNoiseModel.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)
+        sigma = white.sigma
+        weights = jnp.where(kept, 1 / jnp.where(sigma > 0, sigma, jnp.inf) ** 2, 0)
+        filled = fill_gaps_pca(samples, valid, weights, n_modes=fit_config.pca_modes)
+        f, psd, _ = periodogram(filled, fs=fs, padding=padding)
+    model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
+    model = model_class.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)
+    return model, fs
+
+
+def _weight_operator(
+    noise_model: PyTree[NoiseModel],
+    M: MaskOperator,
+    config: MapMakingConfig,
+    tod_format: TODFormat,
+    sample_rate: Array,
+) -> WeightOperator | NestedWeightOperator:
+    """The weight of a tile: its inverse noise covariance, diagonal or banded, with its mask."""
+    white = noise_model.white().inverse_covariance(tod_format.structure, sample_rate)
+    if config.weighting.diagonal_matrix:
+        Ninv = white
+    else:
+        Ninv = toeplitz_inverse_covariance(
+            noise_model, tod_format.structure, sample_rate, config.weighting.correlation_length
+        )
+    if config.gap_treatment == GapTreatment.NESTED:
+        # Nested treatment => correlated weight (Toeplitz)
+        assert isinstance(Ninv, SymmetricBandToeplitzOperator)
+        return NestedWeightOperator.create(Ninv, M, config.gaps.nested, white)
+    # Plain masked weight (exact with diagonal W, explicit gap treatment possible)
+    return WeightOperator.create(Ninv, M)
 
 
 def _sample_mask(data: Any, config: MapMakingConfig) -> Array:
@@ -299,18 +317,27 @@ def _sample_mask(data: Any, config: MapMakingConfig) -> Array:
     return mask
 
 
-def _over_flagged(
+def _dropped_detectors(
     mask: Bool[Array, 'det samp'],
-    n_detectors: Int[Array, ''] | int,
-    n_samples: Int[Array, ''] | int,
-    max_flagged_fraction: float,
-) -> Bool[Array, ' det']:
-    """The detectors with more than `max_flagged_fraction` of their samples flagged.
+    n_detectors: Int[Array, ''],
+    n_samples: Int[Array, ''],
+    use: Bool[Array, ''],
+    config: MapMakingConfig,
+    gaps: GapSplines | None,
+) -> tuple[Bool[Array, ' det'], Bool[Array, ' det']]:
+    """The detectors dropped for having too many samples flagged, and for their gap budget.
 
     Only the first `n_detectors` and `n_samples` are the observation's, those after them padding.
+    A tile that is not used drops none: its samples are all flagged. A detector already dropped
+    for its flags is not counted against the gap budget.
     """
     flagged = jnp.sum(~mask & (jnp.arange(mask.shape[-1]) < n_samples), axis=-1)
-    return (jnp.arange(mask.shape[0]) < n_detectors) & (flagged > max_flagged_fraction * n_samples)
+    real = jnp.arange(mask.shape[0]) < n_detectors
+    over_flagged = use & real & (flagged > config.gaps.max_flagged_fraction * n_samples)
+    if gaps is None:
+        return over_flagged, jnp.zeros_like(over_flagged)
+    counts = gaps.counts(mask & ~over_flagged[:, None], n_samples)
+    return over_flagged, ~over_flagged & (counts > gaps.budget)
 
 
 def _fit_frequencies(
@@ -342,15 +369,6 @@ def _hwp_frequency(
 ) -> Float[Array, '']:
     # Note that the reader extrapolates hwp_angles in the padded region, keeping hwp freq constant
     return (jnp.unwrap(hwp_angles)[-1] - hwp_angles[0]) / jnp.ptp(timestamps) / (2 * jnp.pi)
-
-
-def _mask_projector(*valid_masks: Array | None, tod_format: TODFormat) -> MaskOperator:
-    """Mask operator combining a series of boolean masks (logical AND)."""
-    masks = [mask for mask in valid_masks if mask is not None]
-    combined = functools.reduce(jnp.logical_and, masks) if masks else jnp.array(True)
-    # A per-sample mask (ndet, nsamp) broadcasts right-aligned over a demodulated Stokes TOD's
-    # leading Stokes axis (n, ndet, nsamp), and the sample axis stays last (packed by MaskOperator).
-    return MaskOperator.from_boolean_mask(combined, in_structure=tod_format.structure)
 
 
 def _tod_format(H: AbstractLinearOperator) -> TODFormat:

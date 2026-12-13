@@ -18,6 +18,8 @@ from furax.mapmaking.config import (
     LandscapeConfig,
     MapMakingConfig,
     NestedConfig,
+    NoiseFitConfig,
+    NoiseSource,
     PointingConfig,
     PolynomialOrders,
     SotodlibConfig,
@@ -222,6 +224,33 @@ def test_nested_gaps_reject_detector_tiles():
 def test_correlated_weight_works_with_the_defaults():
     config = MapMakingConfig(weighting=WeightingConfig(mode=WeightingMode.TOEPLITZ))
     assert config.gap_treatment == GapTreatment.EXPLICIT
+
+
+def test_pca_noise_fit_rejects_detector_tiles():
+    fitting = NoiseFitConfig(fill='pca')
+    with pytest.raises(ValueError, match='set detector_tile_size to 0'):
+        MapMakingConfig(weighting=WeightingConfig(fitting=fitting))
+    MapMakingConfig(weighting=WeightingConfig(fitting=fitting), detector_tile_size=0)
+    # nothing is fitted
+    precomputed = WeightingConfig(source=NoiseSource.PRECOMPUTED, fitting=fitting)
+    MapMakingConfig(weighting=precomputed)
+
+
+@pytest.mark.parametrize(
+    ('section', 'expected'),
+    [
+        ({'fill': 'linear'}, NoiseFitConfig()),
+        ({'fill': 'pca'}, NoiseFitConfig(fill='pca')),
+        ({'fill': 'pca', 'pca_modes': 5}, NoiseFitConfig(fill='pca', pca_modes=5)),
+        ({'fill': None}, NoiseFitConfig(fill=None)),
+    ],
+)
+def test_noise_fit_fill_from_yaml(section, expected, tmp_path):
+    config = MapMakingConfig.load_dict({'weighting': {'fitting': section}, 'detector_tile_size': 0})
+    assert config.weighting.fitting == expected
+    path = tmp_path / 'config.yaml'
+    config.dump_yaml(path)
+    assert MapMakingConfig.load_yaml(path) == config
 
 
 def test_correlated_weight_rejects_implicit_templates():

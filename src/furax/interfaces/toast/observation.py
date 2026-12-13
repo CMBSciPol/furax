@@ -333,7 +333,7 @@ class ToastObservation(AbstractGroundObservation[toast.Data]):
         idets = np.argwhere(np.array(self.detectors)[:, None] == fp_data['name'][None, :])[:, 1]
         return OneOverFNoiseModel.from_net(
             net=jnp.array(fp_data['psd_net'][idets].to(u.K * u.s**0.5).value),
-            alpha=jnp.array(-fp_data['psd_alpha'][idets].value),  # Note toast's sign convention
+            alpha=jnp.array(fp_data['psd_alpha'][idets].value),
             fk=jnp.array(fp_data['psd_fknee'][idets].to(u.Hz).value),
             f0=jnp.array(fp_data['psd_fmin'][idets].to(u.Hz).value),
         )

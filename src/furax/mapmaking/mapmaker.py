@@ -1,7 +1,6 @@
 import logging
 import time
 from collections.abc import Collection, Sequence
-from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -36,7 +35,7 @@ from ._observation import (
 from ._pass import TILE_REDUCTIONS, bucket_tiles, tile_kernel
 from ._provenance import provenance
 from ._reader import ObservationReader, TileReader, detector_tile_structure
-from .config import GapTreatment, InjectionMode, MapMakingConfig, NoiseSource, WeightingMode
+from .config import GapTreatment, InjectionMode, MapMakingConfig, WeightingMode
 from .layout import TileLayout, TilePlacement
 from .results import CONFIG_FILE, PROVENANCE_FILE, MapMakingResults, write_json
 from .templates import required_reader_fields
@@ -344,37 +343,6 @@ class MapMakingRun[T]:
         """The tiles of the layout, placed on the devices of the job."""
         return TilePlacement.create(self.layout)
 
-    @cached_property
-    def fit_config(self) -> MapMakingConfig:
-        """The run configuration, with the Welch segment clipped to the shortest observation.
-
-        [`padding_aware_welch`][furax.mapmaking.noise.padding_aware_welch] drops the segments that
-        fall in an observation's padded tail, but the segment length sets the number of frequency
-        bins and so cannot vary with the padding. A segment longer than the shortest observation
-        would therefore leave one partial segment straddling that observation's padding, and its
-        noise fit would see the zeros. Clipping the segment keeps every averaged segment inside
-        real data.
-
-        The clip is taken over the whole dataset rather than over each bucket, so that the noise
-        fit stays independent of how the observations happen to be bucketed. Observation lengths
-        come from the probe, which is an upper bound: an observation that reads shorter than probed
-        still falls back to a partial segment.
-        """
-        weighting = self.config.weighting
-        if weighting.mode == WeightingMode.IDENTITY or weighting.source != NoiseSource.FIT:
-            return self.config  # no PSD is estimated, so the segment length is unused
-        # not `_buffer_shapes`: a length padded further would admit a segment reaching the padding
-        shortest = min(shape.sample_count for shape in self._probe_shapes)
-        nperseg = min(weighting.fitting.nperseg, shortest)
-        if nperseg == weighting.fitting.nperseg:
-            return self.config
-        logger.info(
-            f'Welch segment clipped to {nperseg} samples '
-            f'(configured {weighting.fitting.nperseg}) by the shortest observation'
-        )
-        fitting = replace(weighting.fitting, nperseg=nperseg)
-        return replace(self.config, weighting=replace(weighting, fitting=fitting))
-
     def _log_layout(self) -> None:
         """Log the device layout and what the bucketing costs in padding (rank 0 only)."""
         if jax.process_index() != 0:
@@ -475,11 +443,11 @@ class MapMakingRun[T]:
             owner=bucket.owner,
             segments=bucket.n_segments,
         )
-        kernel = tile_kernel(self.fit_config, self.landscape, self._gap_splines[bucket_index])
+        kernel = tile_kernel(self.config, self.landscape, self._gap_splines[bucket_index])
         (hits, map_rhs, rhs, shared, tile), resolved = map_reduce(
             kernel, ensemble, TILE_REDUCTIONS, sky
         )
-        tiles = bucket_tiles(shared, tile, resolved, bucket, self.placement, self.fit_config)
+        tiles = bucket_tiles(shared, tile, resolved, bucket, self.placement, self.config)
         return hits, map_rhs, {kind: v for kind, v in rhs.items() if v is not None}, tiles
 
     @cached_property

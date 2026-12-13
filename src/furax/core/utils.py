@@ -2,8 +2,9 @@ import dataclasses
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, TypeVar
 
-import numpy as np
+import jax.numpy as jnp
 from jax._src.tree_util import GetAttrKey, register_pytree_with_keys
+from jaxtyping import Array, ArrayLike, Float, Int
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -59,12 +60,15 @@ def register_dataclass_with_keys[T: DataclassInstance](cls: type[T]) -> type[T]:
     return cls
 
 
-def rfft_folds(n_samples: int, n_frequencies: int) -> np.ndarray:
+def rfft_folds(
+    n_samples: Int[ArrayLike, ''], n_frequencies: int
+) -> Float[Array, ' {n_frequencies}']:
     r"""How many times each of the first `n_frequencies` rfft coefficients of a real signal counts.
 
     The zero and Nyquist frequencies count once, the others twice: with these weights $w_f$, the
     inner product of two real signals of $n$ samples is
-    $\frac1n \sum_f w_f \, \mathrm{Re}(\bar{\hat x}_f \hat y_f)$.
+    $\frac1n \sum_f w_f \, \mathrm{Re}(\bar{\hat x}_f \hat y_f)$. The number of samples
+    may be known at run time only.
     """
-    f = np.arange(n_frequencies)
-    return np.where((f == 0) | (2 * f == n_samples), 1.0, 2.0)
+    f = jnp.arange(n_frequencies)
+    return jnp.where((f == 0) | (2 * f == n_samples), 1.0, 2.0)

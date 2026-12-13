@@ -18,6 +18,7 @@ from ._outdir import (
     has_checkpoint,
     remove_run_files,
     run_lock,
+    write_obsids,
     write_status,
 )
 from .util import (
@@ -40,6 +41,9 @@ def run(
     proc_config: Path | None = None,
     obsid: list[str] | None = None,
     obsids_file: Path | None = None,
+    query: str | None = None,
+    tag: list[str] | None = None,
+    exclude_obsids_file: Path | None = None,
     outdir: Path | None = None,
     mapmaking_config: Path | None = None,
     wafer: Annotated[
@@ -61,14 +65,22 @@ def run(
     (legacy path).
 
     The run records its state in `status.json` in `outdir`: `running` from the start, then `done`
-    once every product is written, or `failed`. The mapmaker writes the mapmaking config and
-    the provenance at the start too, so that a run that does not finish leaves them behind.
+    once every product is written, or `failed`. It writes the ids of the observations it selects
+    to `obsids.txt`, which `--obsids-file` takes back, unless it maps every file of `obsdir`. The
+    mapmaker writes the mapmaking config and the provenance at the start too, so that a run that
+    does not finish leaves them behind.
 
     Args:
         init_config: Base-layer preprocessing config file (preproc-db mode).
         proc_config: Optional second-layer preprocessing config file.
         obsid: Observation id(s) to map.
         obsids_file: Text file with one obsid per line.
+        query: Select the observations of the obsdb that match this SQL condition on its columns,
+            e.g. `'timestamp > 1742000000 and el_center > 45 and pwv_mean < 2'`, among those of
+            `obsid` or `obsids_file` if given (preproc-db mode).
+        tag: Select the observations of the obsdb that have this tag (`--tag name=1`) or not
+            (`--tag name=0`), among those of `obsid` or `obsids_file` if given (preproc-db mode).
+        exclude_obsids_file: Text file of the obsids to leave out, one per line (preproc-db mode).
         outdir: Output directory for maps.
         mapmaking_config: Mapmaking config file.
         wafer: Wafer slots to map, every wafer of an observation by default (preproc-db mode). A
@@ -121,6 +133,9 @@ def run(
     if (init_config is None) == (obsdir is None):
         logger.error('Specify exactly one of --init-config (preproc db) or --obsdir (legacy)')
         return 1
+    if (query is not None or tag or exclude_obsids_file) and init_config is None:
+        logger.error('Options --query, --tag and --exclude-obsids-file require --init-config')
+        return 1
     if cache_dir is not None and init_config is None:
         logger.error('Option --cache-dir requires --init-config')
         return 1
@@ -139,7 +154,14 @@ def run(
     # collectives below: every process learns of the failure, and of the observation counts
     failed = False
     try:
-        obsids = resolve_obsids(obsid, obsids_file)
+        obsids = resolve_obsids(
+            obsid,
+            obsids_file,
+            query=query,
+            tag=tag,
+            exclude_obsids_file=exclude_obsids_file,
+            init_config=init_config,
+        )
         if init_config is not None:
             observations = preproc_observations(
                 obsids,
@@ -156,7 +178,7 @@ def run(
             observations = obsdir_observations(obsdir, obsids, config.sotodlib)
     except Exception:
         logger.exception('Loading the observations failed')
-        observations, failed = [], True
+        observations, obsids, failed = [], [], True
     counts = mhu.process_allgather(np.array([len(observations), failed])).reshape(-1, 2)
     if counts[:, 1].any():
         if not failed:  # the process that failed has logged why
@@ -200,6 +222,8 @@ def run(
                         f'Output directory {outdir} holds {earlier}: pass --overwrite or --resume'
                     )
                     refused = True
+                else:
+                    write_obsids(outdir, obsids)
             except DirectoryInUse:
                 logger.error(f'Output directory {outdir} is in use by a run that is still going')
                 refused = True

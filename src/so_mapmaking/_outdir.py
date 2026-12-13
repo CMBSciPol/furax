@@ -19,6 +19,7 @@ from typing import Any
 STATUS_FILE = 'status.json'
 LOG_FILE = 'furax-so-map.log'
 LOCK_FILE = '.lock'
+OBSIDS_FILE = 'obsids.txt'
 
 
 class DirectoryInUse(Exception):
@@ -79,7 +80,7 @@ def has_checkpoint(outdir: Path) -> bool:
 def remove_run_files(outdir: Path) -> None:
     """Delete the files a run writes into `outdir`, and none other.
 
-    They are its status, products, checkpoints and default logs. Other files, such as the
+    They are its status, observation ids, products, checkpoints and default logs. Other files, such as the
     output of a batch scheduler, and the lock of the run, are kept.
     """
     # Deferred: importing furax pulls in JAX, which the CLI parse path does not need
@@ -89,7 +90,7 @@ def remove_run_files(outdir: Path) -> None:
     MapMakingResults.remove(outdir)
     remove_checkpoint_files(outdir)
     logs = outdir.glob('furax-so-map.rank*.log')  # LOG_FILE, as setup_logger suffixes it
-    for path in [outdir / STATUS_FILE, *logs]:
+    for path in [outdir / STATUS_FILE, outdir / OBSIDS_FILE, *logs]:
         path.unlink(missing_ok=True)
 
 
@@ -107,6 +108,15 @@ def claim(outdir: Path, **fields: Any) -> bool:
         return False
     write_status(outdir, RunState.RUNNING, **fields)
     return True
+
+
+def write_obsids(outdir: Path, obsids: list[str]) -> None:
+    """Write the ids of the observations of the run to `obsids.txt`, one per line.
+
+    Nothing is written without ids: the run then maps every file of its `--obsdir`.
+    """
+    if obsids:
+        (outdir / OBSIDS_FILE).write_text(''.join(f'{obs_id}\n' for obs_id in obsids))
 
 
 def write_status(outdir: Path, state: RunState, **fields: Any) -> None:

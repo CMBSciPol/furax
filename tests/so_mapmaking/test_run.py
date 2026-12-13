@@ -51,6 +51,7 @@ def test_run_records_a_done_run_and_keeps_it(tmp_path) -> None:
     assert status['state'] == 'done'
     assert 'finished' in status
     assert 'furax' in json.loads((outdir / 'provenance.json').read_text())
+    assert (outdir / 'obsids.txt').read_text() == 'test_obs\n'
 
     refused = _run(outdir)
     assert refused.returncode == 1
@@ -203,10 +204,11 @@ def _config_file(tmp_path: Path, config: dict[str, Any]) -> Path:
     [
         (['--band', 'f009'], 'f009'),
         (['--wafer', 'ws9'], 'ws9'),
+        (['--query', 'el_center > 45'], 'require --init-config'),
     ],
-    ids=['unknown-band', 'unknown-wafer'],
+    ids=['unknown-band', 'unknown-wafer', 'query-without-obsdb'],
 )
-def test_run_rejects_an_invalid_wafer_or_band(tmp_path, args: list[str], message: str) -> None:
+def test_run_rejects_invalid_arguments(tmp_path, args: list[str], message: str) -> None:
     outdir = tmp_path / 'maps'
     refused = _run(outdir, *args)
     assert refused.returncode != 0

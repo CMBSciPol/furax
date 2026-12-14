@@ -193,6 +193,8 @@ class SOTODLibObservation(AbstractGroundObservation[AxisManager]):
                 fields.add('preprocess.noiseQ_mapmaking')
             else:
                 fields |= {'preprocess.noiseT', 'preprocess.noiseQ', 'preprocess.noiseU'}
+        if ReaderField.FREQUENCY_CUTOFF in requested:
+            fields.add('preprocess.frequency_cutoffs')
 
         data = AxisManager.load(filename, fields=list(fields))
         return cls(data, sotodlib_config, processed=processed)
@@ -496,6 +498,20 @@ class SOTODLibObservation(AbstractGroundObservation[AxisManager]):
         except ValueError:
             return None
         return OneOverFNoiseModel(*fit)
+
+    def get_frequency_cutoff(self) -> float | None:
+        """The low-pass cutoff the preprocessing recorded, or `None` if it holds none.
+
+        For demodulated data, the lowest cutoff of the demodulated streams (`dsT`, `demodQ`,
+        `demodU`); otherwise that of the raw `signal`.
+        """
+        cutoffs = self.data.get('preprocess', {}).get('frequency_cutoffs')
+        if cutoffs is None:
+            return None
+        names = ('dsT', 'demodQ', 'demodU') if self._sotodlib_config.demodulated else ('signal',)
+        # sotodlib records NaN when it could not compute the cutoff
+        values = [v for name in names if name in cutoffs and np.isfinite(v := cutoffs[name])]
+        return float(min(values)) if values else None
 
     def get_demodulated_noise_model(self, stokes: ValidStokesLiteral = 'IQU') -> OneOverFNoiseModel:
         """The 1/f fit of each detector in each requested stream, from the preprocessing."""

@@ -210,5 +210,14 @@ def _pomme_config(tau: int) -> MapMakingConfig:
 def test_fit_frequencies_leave_out_the_range_and_harmonics(options, excluded):
     f = jnp.arange(0.0, 5.0, 0.5)  # sample rate 10 Hz
     hwp_frequency = jnp.array(-1.0)  # its sign is the direction of rotation
-    keep = _fit_frequencies(f, jnp.array(10.0), hwp_frequency, NoiseFitConfig(**options))
+    keep = _fit_frequencies(f, jnp.array(10.0), hwp_frequency, jnp.inf, NoiseFitConfig(**options))
     assert_array_equal(f[~keep], excluded)
+
+
+@pytest.mark.parametrize(('cutoff', 'excluded'), [(3.0, [0.0, 3.0, 3.5, 4.0, 4.5]), (0.0, None)])
+def test_fit_frequencies_leave_out_those_above_the_cutoff(cutoff, excluded):
+    f = jnp.arange(0.0, 5.0, 0.5)  # sample rate 10 Hz
+    config = NoiseFitConfig(mask_hwp_harmonics=False)
+    fit_frequencies = jax.jit(lambda f, cutoff: _fit_frequencies(f, 10.0, 1.0, cutoff, config))
+    keep = fit_frequencies(f, cutoff)
+    assert_array_equal(f[~keep], f if excluded is None else excluded)

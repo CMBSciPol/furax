@@ -50,6 +50,7 @@ class ReaderField(StrEnum):
     Q_BORE_DET = 'q_bore_det'
     Q_SKY_BORE = 'q_sky_bore'
     NOISE_MODEL_FITS = 'noise_model_fits'
+    FREQUENCY_CUTOFF = 'frequency_cutoff'
     AZIMUTH = 'azimuth'
     ELEVATION = 'elevation'
     LEFT_SCAN_MASK = 'left_scan_mask'
@@ -136,6 +137,7 @@ class AbstractObservation[T](ABC):
             ReaderField.Q_BORE_DET,
             ReaderField.Q_SKY_BORE,
             ReaderField.NOISE_MODEL_FITS,
+            ReaderField.FREQUENCY_CUTOFF,
         }
     )
     """Supported data field names for all observations"""
@@ -326,6 +328,13 @@ class AbstractObservation[T](ABC):
 
         Each detector is described on its own: the model holds no correlation across detectors.
         """
+
+    def get_frequency_cutoff(self) -> float | None:
+        """The frequency in Hz above which the TOD was low-passed, or `None` if it is not known.
+
+        A noise fit uses no frequency above it. The default returns `None`.
+        """
+        return None
 
     @abstractmethod
     def get_q_sky_bore(self) -> Float[np.ndarray, 'samp 4']:

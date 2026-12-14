@@ -124,6 +124,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `OneOverFNoiseModel` takes a positive `alpha` and its PSD model is changed to $\sigma^2 (f^\alpha + f_k^\alpha) / (f^\alpha + f_0^\alpha)$; it also fits `f0`, `alpha` below 6, and `fk` below the Nyquist frequency (#533)
 - **Breaking:** the noise fit estimates the PSD with `periodogram` instead of Welch segments: `padding_aware_welch` and `NoiseFitConfig.nperseg` are removed, and `WhiteNoiseModel.fit` and `OneOverFNoiseModel.fit` take the frequencies, PSD and mask of `periodogram` and the `valid_fraction` of its gaps filled without noise (#533)
 - `NoiseFitConfig.max_iter` defaults to 1000 instead of 100 (#533)
+- The noise fit of the mapmaker leaves out the frequencies above the low-pass cutoff of the TOD, which SO data read from their preprocessing (`AbstractObservation.get_frequency_cutoff`) (#563)
+- `NoiseFitConfig.high_freq_nyquist` defaults to `None`: the white band of the noise fit is the top octave of the frequencies it fits, instead of the frequencies above 2% of Nyquist (#563)
 
 ### Removed
 

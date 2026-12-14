@@ -229,13 +229,25 @@ class NoiseFitConfig:
     r"""Only use $f \geq$ `min_freq_nyquist` $\times f_\mathrm{Nyquist}$ for noise fitting."""
 
     max_freq_nyquist: float = 1.0
-    r"""Only use $f <$ `max_freq_nyquist` $\times f_\mathrm{Nyquist}$ for noise fitting."""
+    r"""Only use $f <$ `max_freq_nyquist` $\times f_\mathrm{Nyquist}$ for noise fitting.
+
+    The fit also leaves out the frequencies above the low-pass cutoff of the TOD, when the
+    observation records one.
+    """
 
     low_freq_nyquist: float = 0.02
     r"""PSD at $f <$ `low_freq_nyquist` $\times f_\mathrm{Nyquist}$ assumed dominated by $1/f$."""
 
-    high_freq_nyquist: float = 0.02
-    r"""PSD at $f >$ `high_freq_nyquist` $\times f_\mathrm{Nyquist}$ assumed white."""
+    high_freq_nyquist: float | None = None
+    r"""The white band starts at `high_freq_nyquist` $\times f_\mathrm{Nyquist}$.
+
+    The mean PSD over the white band is the level of a [`WhiteNoiseModel`][] fit, and the starting
+    level of a [`OneOverFNoiseModel`][] fit, which then fits the level over every frequency.
+
+    By default (`None`), the white band is the top octave of the frequencies fitted: those above
+    half the highest one, set by the Nyquist frequency, `max_freq_nyquist` or the low-pass cutoff of
+    the TOD.
+    """
 
     fill: Literal['linear', 'pca'] | None = 'linear'
     """How to fill the flagged samples before estimating the PSD.

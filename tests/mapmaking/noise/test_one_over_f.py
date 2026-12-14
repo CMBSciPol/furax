@@ -6,6 +6,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 from furax.mapmaking.config import NoiseFitConfig
 from furax.mapmaking.noise import OneOverFNoiseModel, periodogram
 from furax.mapmaking.noise.one_over_f import _F0_MIN, _fit_one_over_f_model, _fit_psd_model_masked
+from furax.mapmaking.noise.white import _white_band_start
 from furax.obs.stokes import StokesQU
 
 
@@ -123,7 +124,7 @@ def test_binning_a_periodogram_keeps_the_fit():
         f0_min=_F0_MIN * f[1],
         fk_max=f[-1],
         low_f_threshold=f[-1] * config.low_freq_nyquist,
-        high_f_threshold=f[-1] * config.high_freq_nyquist,
+        high_f_threshold=_white_band_start(f, keep, config),
         max_iter=config.max_iter,
         tol=config.tol,
     )

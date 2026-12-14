@@ -13,7 +13,7 @@ from jaxtyping import Array, ArrayLike, Bool, Float, Key, PyTree
 from ..config import NoiseFitConfig
 from ._base import NoiseModel
 from .spectrum import _positive_or_one, bin_periodogram, draw_stationary
-from .white import WhiteNoiseModel, _approximate_white_noise
+from .white import WhiteNoiseModel, _approximate_white_noise, _white_band_start
 
 _logger = logging.getLogger(__name__)
 
@@ -101,13 +101,13 @@ class OneOverFNoiseModel(NoiseModel):
         or of the frequency resolution $f_1$ if higher. The optimizer works on
         unbounded variables mapped smoothly onto these ranges.
 
-        The starting `sigma` is the white level, the square root of the mean PSD above
-        `config.high_freq_nyquist` of the Nyquist frequency (the highest frequency of the
-        periodogram). The starting `alpha` and `fk` come from a power law fitted to the excess of
-        the PSD over the white level, below `config.low_freq_nyquist` of the Nyquist frequency,
-        with `alpha` at least 1. The optimizer runs from three starting values of `f0`, log-spaced
-        between the lowest frequency used and the starting `fk`, and the fit of highest likelihood
-        is kept. A channel without noise, whose PSD is zero, gets `sigma = alpha = 0`.
+        The starting `sigma` is the white level, the square root of the mean PSD over the white
+        band of [`WhiteNoiseModel.fit`][]. The starting `alpha` and `fk` come from a power law
+        fitted to the excess of the PSD over the white level, below `config.low_freq_nyquist` of the
+        Nyquist frequency, with `alpha` at least 1. The optimizer runs from three starting values of
+        `f0`, log-spaced between the lowest frequency used and the starting `fk`, and the fit of
+        highest likelihood is kept. A channel without noise, whose PSD is zero, gets
+        `sigma = alpha = 0`.
 
         The fit runs on the bins of [`bin_periodogram`][], each weighted by the number of
         independent ordinates it holds, which keeps its cost to about a thousand bins whatever the
@@ -161,6 +161,8 @@ def _fit_one_over_f_model(
     keep = keep & (f > 0)
     lowest = jnp.min(jnp.where(keep, f, jnp.inf))
 
+    white_start = _white_band_start(f, keep, config)
+
     # binning is cheap enough to run on all channels at once; the fit is not (see below)
     binned = bin_periodogram(f, Pxx, keep)
 
@@ -173,7 +175,7 @@ def _fit_one_over_f_model(
             f0_min=_F0_MIN * jnp.maximum(lowest, f[1]),
             fk_max=nyquist,
             low_f_threshold=nyquist * config.low_freq_nyquist,
-            high_f_threshold=nyquist * config.high_freq_nyquist,
+            high_f_threshold=white_start,
             max_iter=config.max_iter,
             tol=config.tol,
         )

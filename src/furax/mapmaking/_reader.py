@@ -361,6 +361,7 @@ class ObservationReader[T](AbstractReader):
                 if stokes is None
                 else jax.ShapeDtypeStruct((len(stokes), n_detectors, 4), dtype)
             ),
+            ReaderField.FREQUENCY_CUTOFF: jax.ShapeDtypeStruct((), dtype),
             ReaderField.AZIMUTH: jax.ShapeDtypeStruct((n_samples,), dtype),
             ReaderField.ELEVATION: jax.ShapeDtypeStruct((n_samples,), dtype),
             ReaderField.LEFT_SCAN_MASK: jax.ShapeDtypeStruct((n_samples,), jnp.bool),
@@ -432,6 +433,10 @@ class ObservationReader[T](AbstractReader):
             ReaderField.Q_BORE_DET: lambda obs: cast(obs.get_q_bore_det()),
             ReaderField.Q_SKY_BORE: lambda obs: cast(obs.get_q_sky_bore()),
             ReaderField.NOISE_MODEL_FITS: get_noise_model_fits,
+            # no cutoff known: no frequency is cut
+            ReaderField.FREQUENCY_CUTOFF: lambda obs: cast(
+                np.asarray(np.inf if (cutoff := obs.get_frequency_cutoff()) is None else cutoff)
+            ),
             ReaderField.AZIMUTH: lambda obs: cast(obs.get_azimuth()),
             ReaderField.ELEVATION: lambda obs: cast(obs.get_elevation()),
             ReaderField.LEFT_SCAN_MASK: lambda obs: cast_bool(obs.get_left_scan_mask()),
@@ -479,6 +484,8 @@ class ObservationReader[T](AbstractReader):
                 return jax.tree.map(lambda s: rng.standard_normal(s.shape).astype(s.dtype), struct)
             if field == ReaderField.NOISE_MODEL_FITS:
                 return jax.tree.map(unit_noise_fit, struct)
+            if field == ReaderField.FREQUENCY_CUTOFF:
+                return np.full(struct.shape, np.inf, struct.dtype)  # a fit that keeps frequencies
             # metadata, masks (all-False), hwp angles: plain zeros per leaf
             return jax.tree.map(zeros, struct)
 

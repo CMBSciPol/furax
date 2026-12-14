@@ -3,6 +3,7 @@ import jax.numpy as jnp
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
+from furax.mapmaking.config import NoiseFitConfig
 from furax.mapmaking.noise import WhiteNoiseModel, periodogram
 
 
@@ -51,6 +52,25 @@ def test_fit_leaves_out_the_frequencies_not_kept():
     psd = jnp.where((f > 2.0) & (f < 3.0), 100.0, 4.0)[None]  # a line on a white level of 2
     keep = (f <= 2.0) | (f >= 3.0)
     assert_allclose(WhiteNoiseModel.fit(f, psd, keep).sigma, [2.0])
+
+
+@pytest.mark.parametrize(
+    ('top', 'high_freq_nyquist', 'sigma'),
+    [
+        (5.0, None, 2.0),  # the top octave, 2.5 to 5 Hz
+        (3.0, None, 2.0),  # the top octave of the kept frequencies, 1.5 to 3 Hz
+        (3.0, 0.5, 2.0),
+        # above 1 Hz: 49 frequencies in the excess, 151 above it
+        (3.0, 0.2, ((49 * 104 + 151 * 4) / 200) ** 0.5),
+    ],
+)
+def test_fit_takes_the_level_in_the_white_band(top, high_freq_nyquist, sigma):
+    f = jnp.linspace(0.0, 5.0, 501)
+    psd = jnp.where(f < 1.5, 104.0, 4.0)[None]  # a low-frequency excess over a white level of 2
+    keep = f <= top
+    config = NoiseFitConfig(high_freq_nyquist=high_freq_nyquist)
+    model = jax.jit(lambda psd: WhiteNoiseModel.fit(f, psd, keep, config=config))(psd)
+    assert_allclose(model.sigma, [sigma], rtol=1e-6)
 
 
 def test_fit_divides_out_the_valid_fraction():

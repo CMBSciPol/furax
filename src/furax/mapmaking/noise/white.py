@@ -94,10 +94,11 @@ class WhiteNoiseModel(NoiseModel):
     ) -> Self:
         r"""The white level of each channel, from its PSD.
 
-        The level is the square root of the mean of the PSD over the kept frequencies above
+        The level is the square root of the mean of the PSD over the white band, divided by
+        `valid_fraction`: the PSD of gaps filled without noise lacks their share of the white
+        noise. The white band holds the kept frequencies above half the highest one, or above
         `config.high_freq_nyquist` of the Nyquist frequency, the highest frequency of the
-        periodogram, divided by `valid_fraction`: the PSD of gaps filled without noise lacks their
-        share of the white noise. A channel without noise has a zero level.
+        periodogram, when it is set. A channel without noise has a zero level.
 
         Args:
             f: The frequencies in Hz.
@@ -109,7 +110,7 @@ class WhiteNoiseModel(NoiseModel):
         """
         config = config or NoiseFitConfig()
         keep = jnp.ones(f.shape, dtype=bool) if keep is None else keep
-        threshold = f[-1] * config.high_freq_nyquist
+        threshold = _white_band_start(f, keep, config)
         flat = psd.reshape(-1, f.size)
         sigma = jax.vmap(lambda p: _approximate_white_noise(f, p, keep, threshold))(flat)
         rho = _positive_or_one(jnp.asarray(valid_fraction, psd.dtype))
@@ -118,6 +119,15 @@ class WhiteNoiseModel(NoiseModel):
     def _variance(self, sample_rate: Float[ArrayLike, '']) -> Float[Array, '*channels']:
         """The variance of each channel per sample, at `sample_rate`."""
         return variance_per_sample(self.sigma**2, sample_rate)
+
+
+def _white_band_start(
+    f: Float[Array, ' freq'], keep: Bool[Array, ' freq'], config: NoiseFitConfig
+) -> Float[Array, '']:
+    """The frequency above which a PSD is white: the top octave of the kept frequencies by default."""
+    if config.high_freq_nyquist is None:
+        return jnp.max(jnp.where(keep, f, 0)) / 2
+    return f[-1] * config.high_freq_nyquist
 
 
 def _approximate_white_noise(

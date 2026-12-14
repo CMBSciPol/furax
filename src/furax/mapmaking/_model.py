@@ -5,7 +5,7 @@ import jax
 import jax.numpy as jnp
 from fastquat import Quaternion
 from jax.tree_util import register_dataclass
-from jaxtyping import Array, Bool, Float, Int, PyTree
+from jaxtyping import Array, ArrayLike, Bool, Float, Int, PyTree
 
 from furax import (
     AbstractLinearOperator,
@@ -147,7 +147,9 @@ class TileModel:
             fields.add(ReaderField.VALID_SCANNING_MASKS)
         if config.weighting.mode != WeightingMode.IDENTITY:
             if config.weighting.source == NoiseSource.FIT:
-                fields.update({ReaderField.SAMPLE_DATA, ReaderField.HWP_ANGLES})
+                fields.update(
+                    {ReaderField.SAMPLE_DATA, ReaderField.HWP_ANGLES, ReaderField.FREQUENCY_CUTOFF}
+                )
             else:
                 fields.add(ReaderField.NOISE_MODEL_FITS)
         return fields
@@ -222,7 +224,8 @@ def _noise_model(
     """The noise model and the sample rate of a tile, given its fields.
 
     A fitted model ignores the samples past `n_samples`, which pad the TOD, and fills those that
-    are not `valid` as `NoiseFitConfig.fill` says. The detectors not `kept` do not change the fit
+    are not `valid` as `NoiseFitConfig.fill` says. It uses no frequency above the low-pass cutoff
+    of the TOD, when the data record one. The detectors not `kept` do not change the fit
     of the others.
     """
     fs = _sample_rate(data[ReaderField.TIMESTAMPS])
@@ -255,7 +258,8 @@ def _noise_model(
         f, psd, in_window = periodogram(interpolate_gaps(samples, valid), fs=fs, padding=padding)
         fraction = window_valid_fraction(~valid, padding=padding)
     fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
-    keep = in_window & _fit_frequencies(f, fs, fhwp, fit_config)
+    cutoff = data.get(ReaderField.FREQUENCY_CUTOFF, jnp.inf)
+    keep = in_window & _fit_frequencies(f, fs, fhwp, cutoff, fit_config)
     if fit_config.fill == 'pca':
         # the modes weight the detectors by their inverse white variance, from the linear fill;
         # a detector of zero level, or not kept, is left out of the modes
@@ -344,15 +348,19 @@ def _fit_frequencies(
     f: Float[Array, ' freq'],
     sample_rate: Float[Array, ''],
     hwp_frequency: Float[Array, ''],
+    cutoff: Float[ArrayLike, ''],
     config: NoiseFitConfig,
 ) -> Bool[Array, ' freq']:
-    """The frequencies a noise fit uses: in the range of `config`, out of the harmonics it masks.
+    """The frequencies a noise fit uses: in the range of `config`, below `cutoff`, unmasked.
+
+    `cutoff` is the low-pass cutoff of the TOD, in Hz: no frequency above it is white.
 
     The masked bands, `config.freq_mask_width` wide, are those of the 1st, 2nd and 4th harmonics
     of the HWP and of the 1st and 2nd of the pulse tube cooler, as `config` selects them.
     """
     nyquist = sample_rate / 2
     keep = (f >= nyquist * config.min_freq_nyquist) & (f < nyquist * config.max_freq_nyquist)
+    keep &= f < cutoff
     centres = []
     if config.mask_hwp_harmonics:
         centres += [n * jnp.abs(hwp_frequency) for n in (1, 2, 4)]

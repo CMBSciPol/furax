@@ -46,6 +46,7 @@ def test_reader_all_fields(observations) -> None:
         'q_bore_det': jax.ShapeDtypeStruct((ndet_max, 4), dtype=jnp.float64),
         'q_sky_bore': jax.ShapeDtypeStruct((nsample_max, 4), dtype=jnp.float64),
         'noise_model_fits': jax.ShapeDtypeStruct((ndet_max, 4), dtype=jnp.float64),
+        'frequency_cutoff': jax.ShapeDtypeStruct((), dtype=jnp.float64),
         'azimuth': jax.ShapeDtypeStruct((nsample_max,), dtype=jnp.float64),
         'elevation': jax.ShapeDtypeStruct((nsample_max,), dtype=jnp.float64),
         'left_scan_mask': jax.ShapeDtypeStruct((nsample_max,), dtype=jnp.bool),
@@ -72,6 +73,7 @@ def test_reader_all_fields(observations) -> None:
         assert tuple(padding['q_bore_det']) == (ndet_max - ndet, 0)
         assert tuple(padding['q_sky_bore']) == (nsample_max - nsample, 0)
         assert tuple(padding['noise_model_fits']) == (ndet_max - ndet, 0)
+        assert datum['frequency_cutoff'] == jnp.inf  # the interface knows of none
         assert tuple(padding['azimuth']) == (nsample_max - nsample,)
         assert tuple(padding['elevation']) == (nsample_max - nsample,)
         assert tuple(padding['left_scan_mask']) == (nsample_max - nsample,)

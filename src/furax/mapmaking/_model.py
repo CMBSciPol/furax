@@ -255,7 +255,9 @@ def _noise_model(
         fraction = 1.0
     else:
         # without noise: the fits divide out the share of the white noise the gaps lack
-        f, psd, in_window = periodogram(interpolate_gaps(samples, valid), fs=fs, padding=padding)
+        f, psd, in_window = periodogram(
+            interpolate_gaps(samples, valid, fs), fs=fs, padding=padding
+        )
         fraction = window_valid_fraction(~valid, padding=padding)
     fhwp = _hwp_frequency(data[ReaderField.TIMESTAMPS], data[ReaderField.HWP_ANGLES])
     cutoff = data.get(ReaderField.FREQUENCY_CUTOFF, jnp.inf)
@@ -266,7 +268,7 @@ def _noise_model(
         white = WhiteNoiseModel.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)
         sigma = white.sigma
         weights = jnp.where(kept, 1 / jnp.where(sigma > 0, sigma, jnp.inf) ** 2, 0)
-        filled = fill_gaps_pca(samples, valid, weights, n_modes=fit_config.pca_modes)
+        filled = fill_gaps_pca(samples, valid, weights, fs, n_modes=fit_config.pca_modes)
         f, psd, _ = periodogram(filled, fs=fs, padding=padding)
     model_class = WhiteNoiseModel if config.binned else OneOverFNoiseModel
     model = model_class.fit(f, psd, keep=keep, valid_fraction=fraction, config=fit_config)

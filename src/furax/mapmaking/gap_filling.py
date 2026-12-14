@@ -99,8 +99,15 @@ def fill_gaps_constrained(
     xi = generate_noise_realization(key, ninv, metadata)
     if preconditioner is None:
         preconditioner = _diagonal(ninv).I
-    # Start from the lines across the gaps: CG is slow to build the drifts of long gaps
-    start = m_bad(jax.tree.map(interpolate_gaps, tree.sub(x, xi), mask.to_boolean_mask()))
+    # Start from the lines across the gaps: CG is slow to build the drifts of long gaps. A start
+    # only needs to be close, so the edge window stays in samples.
+    start = m_bad(
+        jax.tree.map(
+            partial(_interpolate_gaps, half_width=_MAX_HALF_WIDTH),
+            tree.sub(x, xi),
+            mask.to_boolean_mask(),
+        )
+    )
     # M_b N⁻¹ M_b is singular (zero on good) but SPD on the gaps, where CG stays from such a start
     d_bad = cg(
         m_bad @ ninv @ m_bad,
@@ -125,17 +132,25 @@ def _diagonal(ninv: FourierOperator | SymmetricBandToeplitzOperator) -> Diagonal
 
 
 def interpolate_gaps(
-    x: Float[Array, '*channels samples'], valid: Bool[Array, '...']
+    x: Float[Array, '*channels samples'],
+    valid: Bool[Array, '...'],
+    sample_rate: float | Float[Array, ''],
 ) -> Float[Array, '*channels samples']:
     """Replace flagged time samples by linear interpolation, without noise.
 
-    Each gap is replaced with the line between the means of the valid samples within 32 of each
-    edge. Before the first valid sample and after the last one, the line is constant, at the mean
-    near that sample. A channel without valid samples is set to zero.
+    Each gap is replaced with the line between the means of the valid samples within 0.1 s of
+    each edge, and at most 32 samples away. Before the first valid sample and after the last one,
+    the line is constant, at the mean near that sample. A channel without valid samples is set to
+    zero.
+
+    The window is set in time so that the fill follows a drifting signal at any sample rate: a
+    mean over a longer time departs from the value at the edge, and the fill steps there. At low
+    sample rates, the window holds a few samples, and the fill keeps part of their white noise.
 
     Args:
         x: The time series to interpolate, along the last axis.
         valid: Validity mask, broadcastable to `x`.
+        sample_rate: The sample rate of `x`, in Hz.
 
     Returns:
         `x` with its flagged samples replaced.
@@ -145,19 +160,31 @@ def interpolate_gaps(
 
         >>> x = jnp.where(jnp.arange(300) < 150, 1.0, 5.0)
         >>> valid = jnp.ones(300, dtype=bool).at[101:200].set(False)
-        >>> filled = interpolate_gaps(x, valid)
+        >>> filled = interpolate_gaps(x, valid, sample_rate=200.0)
         >>> assert jnp.allclose(filled[100:201], jnp.linspace(1, 5, 101))
     """
+    half_width = jnp.clip(jnp.round(_HALF_WINDOW_SECONDS * sample_rate), 1, _MAX_HALF_WIDTH)
+    return _interpolate_gaps(x, valid, half_width)
+
+
+# The half-width of the window centred on each edge of a gap, to average its valid samples: in
+# seconds, and its cap in samples, which sets the static size of the averaging kernel
+_HALF_WINDOW_SECONDS = 0.1
+_MAX_HALF_WIDTH = 32
+
+
+def _interpolate_gaps(
+    x: Float[Array, '*channels samples'], valid: Bool[Array, '...'], half_width: Array | int
+) -> Float[Array, '*channels samples']:
+    """`interpolate_gaps` with the half-width of the edge windows in samples."""
     valid = jnp.broadcast_to(valid, x.shape)
-    return jnp.where(valid, x, _interpolate_channel(x, valid))
+    return jnp.where(valid, x, _interpolate_channel(x, valid, half_width))
 
 
-# The width in samples of the window centred on each edge of a gap, to average its valid samples
-_EDGE_MEAN_WINDOW = 64
-
-
-@partial(jnp.vectorize, signature='(n),(n)->(n)')
-def _interpolate_channel(x: Float[Array, ' n'], valid: Bool[Array, ' n']) -> Float[Array, ' n']:
+@partial(jnp.vectorize, signature='(n),(n),()->(n)')
+def _interpolate_channel(
+    x: Float[Array, ' n'], valid: Bool[Array, ' n'], half_width: Array
+) -> Float[Array, ' n']:
     """The lines of `interpolate_gaps` for one channel, only meaningful in the gaps."""
     n = x.size
     t = jnp.arange(n)
@@ -170,9 +197,11 @@ def _interpolate_channel(x: Float[Array, ' n'], valid: Bool[Array, ' n']) -> Flo
     right = jnp.clip(jnp.where(after == n, before, after), 0, n - 1)
 
     # sum each window directly: differences of a running sum would lose precision
-    def window_sum(y: Float[Array, ' n']) -> Float[Array, ' n']:
-        zero = jnp.zeros((), y.dtype)
-        return jax.lax.reduce_window(y, zero, jax.lax.add, (_EDGE_MEAN_WINDOW,), (1,), 'SAME')
+    offsets = jnp.arange(-_MAX_HALF_WIDTH, _MAX_HALF_WIDTH + 1)
+    kernel = (jnp.abs(offsets) <= half_width).astype(x.dtype)
+
+    def window_sum(y):
+        return jnp.convolve(y, kernel, mode='same', precision=jax.lax.Precision.HIGHEST)
 
     counts = window_sum(valid.astype(x.dtype))
     local = window_sum(jnp.where(valid, x, 0)) / jnp.maximum(counts, 1)
@@ -184,6 +213,7 @@ def fill_gaps_pca(
     x: Float[Array, '*streams detectors samples'],
     valid: Bool[Array, '*#channels #samples'],
     weights: Float[Array, '*#streams #detectors'],
+    sample_rate: float | Float[Array, ''],
     *,
     n_modes: int = 3,
 ) -> Float[Array, '*streams detectors samples']:
@@ -218,6 +248,7 @@ def fill_gaps_pca(
         weights: The inverse white noise variance of each detector. Only the relative weights of
             detectors matter. A detector with zero weight is excluded and does not contribute to
             the estimation of the common modes. Its gaps are filled by linear interpolation.
+        sample_rate: The sample rate of `x`, in Hz.
         n_modes: The number of modes. A flagged detector takes its amplitudes from the others,
             which must be at least as many as the modes: with no fewer modes than detectors, the
             gaps are interpolated linearly.
@@ -234,21 +265,21 @@ def fill_gaps_pca(
         >>> drift = 10 * jnp.sin(jnp.arange(1000) / 20)
         >>> x = drift + jax.random.normal(jax.random.key(0), (10, 1000))
         >>> valid = jnp.ones((10, 1000), dtype=bool).at[3, 400:500].set(False)
-        >>> filled = fill_gaps_pca(x, valid, jnp.ones(10), n_modes=1)
+        >>> filled = fill_gaps_pca(x, valid, jnp.ones(10), sample_rate=200.0, n_modes=1)
         >>> assert jnp.std(filled[3, 400:500] - drift[400:500]) < 1.5
     """
     if n_modes < 1:
         raise ValueError(f'n_modes must be at least 1, got {n_modes}')
     valid = jnp.broadcast_to(valid, x.shape)
     if n_modes >= x.shape[-2]:
-        return interpolate_gaps(x, valid)
+        return interpolate_gaps(x, valid, sample_rate)
 
     # step 1: y, the detectors at unit white noise, interpolated across their gaps and centered
     w = jnp.sqrt(jnp.maximum(weights, 0))[..., None].astype(x.dtype)
     u = valid & (w > 0)  # the samples that enter the modes
     measured = u.any(axis=-2, keepdims=True)  # false where no detector measures, e.g. padding
     n = jnp.maximum(measured.sum(axis=-1, keepdims=True), 1)
-    y = interpolate_gaps(w * x, u)
+    y = interpolate_gaps(w * x, u, sample_rate)
     mean = jnp.sum(y, axis=-1, keepdims=True, where=measured) / n
     y = jnp.where(measured, y - mean, 0)
 
@@ -265,12 +296,12 @@ def fill_gaps_pca(
     fitted = eigvalsh(gram)[..., 0] > 0.03
     gram = jnp.where(fitted[..., None, None], gram, jnp.eye(n_modes, dtype=x.dtype))
     a = jnp.linalg.solve(gram, proj[..., None])[..., 0].mT
-    a = interpolate_gaps(a, fitted[..., None, :])
+    a = interpolate_gaps(a, fitted[..., None, :], sample_rate)
     # V a in the units of x; a detector out of the modes gets none, and is filled linearly in step 4
     modes = jnp.where(u.any(axis=-1, keepdims=True), (mean + V @ a) / jnp.where(w > 0, w, 1), 0)
 
     # step 4: what the modes leave in each detector is interpolated
-    return jnp.where(valid, x, modes + interpolate_gaps(x - modes, valid))
+    return jnp.where(valid, x, modes + interpolate_gaps(x - modes, valid, sample_rate))
 
 
 def generate_noise_realization(

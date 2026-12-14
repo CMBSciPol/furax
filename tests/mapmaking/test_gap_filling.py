@@ -217,24 +217,40 @@ def test_noise_realization_is_independent_between_streams(with_metadata):
 
 
 @pytest.mark.parametrize('do_jit', [False, True])
-def test_interpolate_gaps(do_jit):
+@pytest.mark.parametrize(
+    ('sample_rate', 'half_width'), [(8.0, 1), (20.0, 2), (200.0, 20), (1000.0, 32)]
+)
+def test_interpolate_gaps(do_jit, sample_rate, half_width):
     # padded ends and a gap, the same for two channels
     func = jax.jit(interpolate_gaps) if do_jit else interpolate_gaps
     t = np.arange(400)
     valid = ((t >= 100) & (t < 200)) | ((t >= 250) & (t < 350))
     signal = np.random.default_rng(0).normal(size=(2, 400)) + np.where(t < 225, 1.0, 30.0)
-    # the means of the valid samples in a window of 64 around the first and last of each stretch
-    windows = {100: (100, 133), 199: (168, 200), 250: (250, 283), 349: (318, 350)}
-    means = [[x[start:stop].mean() for start, stop in windows.values()] for x in signal]
-    lines = np.stack([np.interp(t, list(windows), mean) for mean in means])
-    actual = func(jnp.where(valid, signal, 1e6), jnp.array(valid))
+    # the means of the valid samples within 0.1 s, at most 32 samples, of each edge
+    edges = [100, 199, 250, 349]
+    near = [valid & (np.abs(t - edge) <= half_width) for edge in edges]
+    means = [[x[window].mean() for window in near] for x in signal]
+    lines = np.stack([np.interp(t, edges, mean) for mean in means])
+    actual = func(jnp.where(valid, signal, 1e6), jnp.array(valid), sample_rate)
     assert_allclose(actual, np.where(valid, signal, lines), rtol=1e-12)
+
+
+def test_interpolate_gaps_follows_a_drift_at_a_low_sample_rate():
+    # a parabola sampled at 8 Hz with a short gap: the fill meets the drift at both edges
+    t = np.arange(800) / 8.0
+    drift = (t - 50.0) ** 2
+    valid = np.ones(800, bool)
+    valid[400:403] = False
+    filled = interpolate_gaps(jnp.asarray(drift), jnp.asarray(valid), 8.0)
+    line = np.interp(t[400:403], t[[399, 403]], drift[[399, 403]])
+    # the edge means, over 3 samples, miss the drift by less than 0.05; over 64, by about 6
+    assert_allclose(filled[400:403], line, atol=0.05)
 
 
 def test_interpolate_gaps_without_valid_samples():
     # a mask per channel: the first one is valid, the second one is flagged
     x = jnp.full((2, 100), 1e6)
-    filled = interpolate_gaps(x, jnp.array([[True], [False]]))
+    filled = interpolate_gaps(x, jnp.array([[True], [False]]), 1.0)
     assert_array_equal(filled, x.at[1].set(0))
 
 
@@ -280,12 +296,12 @@ def test_fill_gaps_pca_leaves_the_white_noise_only(do_jit):
     x, level = _atmosphere(32, 2**13)
     valid = _staggered_gaps(32, 2**13)
 
-    fill = partial(fill_gaps_pca, n_modes=1)
+    fill = partial(fill_gaps_pca, sample_rate=200.0, n_modes=1)
     func = jax.jit(fill) if do_jit else fill
     filled = func(jnp.where(valid, x, 1e6), valid, level**-2)
     assert_array_equal(filled[valid], x[valid])
     assert_allclose(_rms(filled, x, level, ~valid), _smallest_rms(level), rtol=0.05)
-    linear = interpolate_gaps(x, valid)
+    linear = interpolate_gaps(x, valid, 200.0)
     assert _rms(linear, x, level, ~valid) > 1.5 * _rms(filled, x, level, ~valid)
     # only the ratios of the weights matter
     assert_allclose(func(x, valid, 49 * level**-2), filled, rtol=1e-8)
@@ -299,8 +315,8 @@ def test_fill_gaps_pca_interpolates_the_modes_that_the_valid_detectors_miss():
     x = x + jnp.repeat(wafers, 16, axis=0)
     # the first wafer is flagged at once: no valid detector measures its own drift there
     valid = jnp.ones((48, n), dtype=bool).at[:16, 2000:2400].set(False)
-    filled = fill_gaps_pca(x, valid, level**-2, n_modes=4)
-    linear = interpolate_gaps(x, valid)
+    filled = fill_gaps_pca(x, valid, level**-2, 200.0, n_modes=4)
+    linear = interpolate_gaps(x, valid, 200.0)
     assert _rms(filled, x, level, ~valid) < 1.1 * _rms(linear, x, level, ~valid)
 
 
@@ -309,11 +325,11 @@ def test_fill_gaps_pca_leaves_out_the_detectors_of_zero_weight():
     x = x.at[0].add(1e3 * jnp.sin(jnp.arange(2**12) / 50))  # a strong mode of its own
     valid = _staggered_gaps(8, 2**12)
     weights = (level**-2).at[0].set(0)
-    filled = fill_gaps_pca(x, valid, weights, n_modes=1)
+    filled = fill_gaps_pca(x, valid, weights, 200.0, n_modes=1)
     assert_array_equal(filled[valid], x[valid])
-    others = fill_gaps_pca(x[1:], valid[1:], weights[1:], n_modes=1)
+    others = fill_gaps_pca(x[1:], valid[1:], weights[1:], 200.0, n_modes=1)
     assert_allclose(filled[1:], others, rtol=1e-8)
-    assert_allclose(filled[0], interpolate_gaps(x[0], valid[0]), rtol=1e-12)
+    assert_allclose(filled[0], interpolate_gaps(x[0], valid[0], 200.0), rtol=1e-12)
 
 
 def test_fill_gaps_pca_does_not_depend_on_the_padding():
@@ -324,8 +340,8 @@ def test_fill_gaps_pca_does_not_depend_on_the_padding():
     padded = jnp.zeros((8, 2 * n)).at[:, :n].set(x)
     padded_valid = jnp.zeros((8, 2 * n), bool).at[:, :n].set(valid)
     assert_allclose(
-        fill_gaps_pca(padded, padded_valid, weights)[:, :n],
-        fill_gaps_pca(x, valid, weights),
+        fill_gaps_pca(padded, padded_valid, weights, 200.0)[:, :n],
+        fill_gaps_pca(x, valid, weights, 200.0),
         rtol=1e-8,
     )
 
@@ -336,13 +352,13 @@ def test_fill_gaps_pca_handles_detectors_without_samples_or_weight():
     valid = _staggered_gaps(8, 2**12).at[0].set(False)
     # the second detector is constant: its weight is zero
     weights = (level**-2).at[1].set(0)
-    filled = fill_gaps_pca(x, valid, weights)
+    filled = fill_gaps_pca(x, valid, weights, 200.0)
     assert jnp.all(jnp.isfinite(filled))
     assert_array_equal(filled[valid], x[valid])
     assert_array_equal(filled[0], 0)
     assert_allclose(filled[1], 3.0, rtol=1e-12)
     # they do not change the modes of the others
-    assert_allclose(filled[2:], fill_gaps_pca(x[2:], valid[2:], weights[2:]), rtol=1e-8)
+    assert_allclose(filled[2:], fill_gaps_pca(x[2:], valid[2:], weights[2:], 200.0), rtol=1e-8)
 
 
 def test_fill_gaps_pca_treats_each_stream_on_its_own():
@@ -350,19 +366,19 @@ def test_fill_gaps_pca_treats_each_stream_on_its_own():
     valid = _staggered_gaps(8, 2**12)
     streams = jnp.stack([x, x[::-1] ** 2])
     weights = jnp.stack([level**-2, level[::-1] ** -4])
-    filled = fill_gaps_pca(streams, valid, weights)
+    filled = fill_gaps_pca(streams, valid, weights, 200.0)
     for k in range(2):
-        assert_allclose(filled[k], fill_gaps_pca(streams[k], valid, weights[k]), rtol=1e-8)
+        assert_allclose(filled[k], fill_gaps_pca(streams[k], valid, weights[k], 200.0), rtol=1e-8)
 
 
 def test_fill_gaps_pca_rejects_no_mode():
     with pytest.raises(ValueError, match='n_modes'):
-        fill_gaps_pca(jnp.zeros((4, 100)), jnp.ones(100, bool), jnp.ones(4), n_modes=0)
+        fill_gaps_pca(jnp.zeros((4, 100)), jnp.ones(100, bool), jnp.ones(4), 200.0, n_modes=0)
 
 
 @pytest.mark.parametrize('n_modes', [4, 5])
 def test_fill_gaps_pca_with_no_fewer_modes_than_detectors_is_linear(n_modes):
     x = jax.random.normal(jax.random.key(0), (4, 100))
     valid = jnp.ones((4, 100), bool).at[1, 40:60].set(False)
-    filled = fill_gaps_pca(x, valid, jnp.ones(4), n_modes=n_modes)
-    assert_array_equal(filled, interpolate_gaps(x, valid))
+    filled = fill_gaps_pca(x, valid, jnp.ones(4), 200.0, n_modes=n_modes)
+    assert_array_equal(filled, interpolate_gaps(x, valid, 200.0))

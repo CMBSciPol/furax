@@ -88,7 +88,7 @@ def test_periodogram_fits_a_steep_spectrum():
     signal = long[:, n : 2 * n] + 100.0
     gaps = _gaps(n)
 
-    filled = interpolate_gaps(jnp.where(gaps, 1e6, signal), ~gaps)
+    filled = interpolate_gaps(jnp.where(gaps, 1e6, signal), ~gaps, 10.0)
     model = OneOverFNoiseModel.fit(*_periodogram(filled, (0, 0)))
 
     assert_allclose(model.sigma, truth.sigma, rtol=0.02)
@@ -98,7 +98,10 @@ def test_periodogram_fits_a_steep_spectrum():
 
 @pytest.mark.parametrize('padding', [0, 4_096])
 @pytest.mark.parametrize('length', [10, 1_000], ids=['short gaps', 'long gaps'])
-def test_valid_fraction_is_the_white_level_a_fill_without_noise_keeps(length, padding):
+# at a low sample rate, the edge means of the fill hold a few samples, and it keeps part of their
+# white noise: short gaps then read a lower level
+@pytest.mark.parametrize(('fs', 'rtol'), [(200.0, 0.01), (8.0, 0.05)])
+def test_valid_fraction_is_the_white_level_a_fill_without_noise_keeps(length, padding, fs, rtol):
     # unit white noise, a fifth of it flagged
     n = 2**16
     signal = jax.random.normal(jax.random.key(0), (8, n), dtype=jnp.float64)
@@ -106,12 +109,13 @@ def test_valid_fraction_is_the_white_level_a_fill_without_noise_keeps(length, pa
     for start in range(1_000, n - padding - length, 5 * length):
         gaps = gaps.at[start : start + length].set(True)
     padded = jnp.arange(n) >= n - padding
-    f, psd, keep = _periodogram(interpolate_gaps(signal, ~(gaps | padded)), (0, padding))
-    white = jnp.mean(psd[:, keep & (f > 1.0)]) / (2 / 10.0)
+    filled = interpolate_gaps(signal, ~(gaps | padded), fs)
+    f, psd, keep = periodogram(filled, fs=fs, padding=(0, padding))
+    white = jnp.mean(psd[:, keep & (f > fs / 10)]) / (2 / fs)
     fraction = window_valid_fraction(jnp.broadcast_to(gaps, signal.shape), padding=(0, padding))
     assert fraction.shape == (8,)
     assert white < 0.85
-    assert_allclose(white / fraction, 1, rtol=0.01)
+    assert_allclose(white / fraction, 1, rtol=rtol)
 
 
 def test_valid_fraction_of_a_window_of_gaps_only_is_zero():

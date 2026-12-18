@@ -17,11 +17,11 @@ exclude_docs = """
 nav = [
   { "Home" = "index.md" },
   { "User Guide" = [
-      "user-guide/getting-started.md",
-      "user-guide/data-structures.md",
-      "user-guide/operators.md",
-      "user-guide/distributing-work.md",
-      "user-guide/ensembles.md",
+      "user-guide/getting-started.ipynb",
+      "user-guide/data-structures.ipynb",
+      "user-guide/operators.ipynb",
+      "user-guide/distributing-work.ipynb",
+      "user-guide/ensembles.ipynb",
       "user-guide/so-mapmaking.md",
   ] },
   { "Examples" = [
@@ -44,6 +44,18 @@ extra_javascript = [
 extra_css = [
     "stylesheets/extra.css",
 ]
+
+# Execute and render the user-guide notebooks
+# https://zensical.org/docs/compatibility/mkdocs/plugins/
+[project.plugins.mkdocs-jupyter]
+include = ["*.ipynb"]
+execute = true
+# A cell that raises fails the build.
+allow_errors = false
+# The cache ignores changes in src/, which would leave outdated outputs on the pages.
+cache = false
+# Apply the Markdown extensions of the site (cross-references, admonitions) to the text cells.
+markdown_cell_processor = "mkdocs"
 
 # Generate the API reference from the source tree
 # https://zensical.org/docs/setup/extensions/mkdocstrings/

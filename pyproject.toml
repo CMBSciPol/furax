@@ -100,10 +100,11 @@ dev = [
     'pytest-notebook>=0.10',
 ]
 docs = [
-    'zensical>=0.0.66',
+    'zensical>=0.1.7',
     'mkdocstrings-python>=2.0.5',
     'ipykernel>=6.30',
     'nbconvert>=7.16',
+    'jupytext>=1.13.8',  # required by zensical to render notebooks
 ]
 lint = ['prek>=0.4.12']
 cuda = ['jax[cuda13]>=0.11.0,!=0.12.0.*,!=0.12.1']

@@ -87,9 +87,9 @@ weighted_data = weight_op(stokes_data)
 
 ## Documentation Contents
 
-- **User Guide**: [Getting started](user-guide/getting-started.md),
-  [Data structures](user-guide/data-structures.md), [Operators](user-guide/operators.md),
-  [Distributing work](user-guide/distributing-work.md), [Ensembles](user-guide/ensembles.md),
+- **User Guide**: [Getting started](user-guide/getting-started.ipynb),
+  [Data structures](user-guide/data-structures.ipynb), [Operators](user-guide/operators.ipynb),
+  [Distributing work](user-guide/distributing-work.ipynb), [Ensembles](user-guide/ensembles.ipynb),
   [Mapping SO observations](user-guide/so-mapmaking.md)
 - **Examples**: [Component separation](examples/component_separation.md),
   [Mapmaking](examples/mapmaking.md)

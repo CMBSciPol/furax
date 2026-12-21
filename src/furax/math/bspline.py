@@ -43,15 +43,16 @@ def _n_grid_knots(n_knots: int) -> int:
 def _spline_position(times: Float[Array, ' samp'], n_grid_knots: int) -> Float[Array, ' samp']:
     """Rescale times onto the integer knot grid of ``K = n_grid_knots`` knots.
 
-    Maps ``[t_min, t_max]`` to ``[2, K - 2]``, leaving 2 padding knots per end. A cubic B-spline
-    spans 4 knots, so splines sum to 1 over this range (partition of unity).
+    Maps ``[t_min, t_max]`` to ``[2, K - 1]``, so the ``n_knots = K - 2`` integer knots
+    ``2, ..., K - 1`` span the data, with one extra basis function beyond each end. A cubic
+    B-spline spans 4 knots, so splines sum to 1 over this range (partition of unity).
     """
     t_min = jnp.min(times)
     t_max = jnp.max(times)
     span = t_max - t_min
-    safe_span = jnp.where(span > 0, span, 1.0)  # avoid 0/0 nan in the degenerate branch
-    t = jnp.where(span > 0, (times - t_min) / safe_span, 0.0)  # to [0, 1]; degenerate span -> 0
-    return 2.0 + t * (n_grid_knots - 4)  # to [2, K - 2], knot spacing 1
+    safe_span = jnp.where(span > 0, span, 1.0)
+    t = jnp.where(span > 0, (times - t_min) / safe_span, 0.0)
+    return 2.0 + t * (n_grid_knots - 3)
 
 
 def spline_basis(

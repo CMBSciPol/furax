@@ -670,12 +670,12 @@ def spline_drift_basis(
 def _spline_block_lengths(n_samples: int, n_knots: int) -> tuple[int, int] | None:
     """The `block_lengths` of a spline of `n_knots` knots over evenly spaced samples.
 
-    The samples lie `Δ = (n_samples − 1) / (n_knots − 2)` apart from knot to knot, so a window
+    The samples lie `Δ = (n_samples − 1) / (n_knots − 1)` apart from knot to knot, so a window
     starts at the same knot for `⌊Δ⌋` or `⌈Δ⌉` of them. One sample of slack either way leaves room
     for the jitter of real timestamps. `None` when knots are closer than samples, so that some
     knot starts no window.
     """
-    n_intervals = n_knots - 2
+    n_intervals = n_knots - 1
     if n_intervals < 1:  # a single run
         return 1, n_samples
     if n_samples - 1 < n_intervals:
@@ -770,7 +770,7 @@ def azimuth_spline_basis(
     that function instead would leave the constant too close to the span.
     """
     # the last of the `n_knots + 1` functions of `spline_basis` is zero over the azimuth range
-    splines = bspline.spline_basis(azimuth, n_knots - 1)[:-1].astype(dtype)
+    splines = bspline.spline_basis(azimuth, n_knots - 2).astype(dtype)
     values = _by_scan(splines, scan_masks)
     return TensorBasis(values[:-1] - values[-1:])
 

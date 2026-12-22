@@ -146,8 +146,8 @@ def test_fit_of_a_padded_periodogram_matches_the_unpadded_one():
 
 
 def test_fit_of_a_padded_white_periodogram_is_finite():
-    # without a 1/f excess the fit starts from the frequencies of the bins, the top ones past the
-    # window without kept ordinates
+    # without a 1/f excess the frequencies of the bins bound the starts of f0, and the top bins, past
+    # the window, have no kept ordinates
     n, n_buffer = 2**14, 3 * 2**13  # the shapes of the test above
     samples = jax.random.normal(jax.random.key(0), (1, n))
     padded = jnp.zeros((1, n_buffer)).at[:, :n].set(samples)
@@ -157,25 +157,30 @@ def test_fit_of_a_padded_white_periodogram_is_finite():
 
 
 @pytest.mark.parametrize(
-    ('alpha', 'f0'),
+    ('alpha', 'fk', 'f0'),
     [
         # a decade below the knee, where a fixed f0 flattened the fitted alpha by 0.3 to 0.5
-        (1.0, 0.05),
-        (2.0, 0.05),
-        (3.0, 0.05),
+        (1.0, 0.5, 0.05),
+        (2.0, 0.5, 0.05),
+        (3.0, 0.5, 0.05),
         # 0.3 fk, where the spectrum rises by a factor of 27 only: a start from the power law of the
         # lowest frequencies, nearly flat, sent some channels to alpha = 0 and fk to infinity
-        (3.0, 0.15),
+        (3.0, 0.5, 0.15),
+        # flat over all the frequencies the start is estimated from, below 0.2 Hz: a start with the
+        # knee at the lowest frequency left some channels in a local minimum, with f0 far too low
+        (3.0, 3.0, 1.0),
     ],
 )
-def test_fit_recovers_a_spectrum_that_flattens_within_the_band(alpha, f0):
+def test_fit_recovers_a_spectrum_that_flattens_within_the_band(alpha, fk, f0):
     # the statistical error of one channel is about 0.1 on alpha and 10 to 40% on f0
-    truth = OneOverFNoiseModel(*(jnp.full(16, v) for v in (1.0, alpha, 0.5, f0)))
+    truth = OneOverFNoiseModel(*(jnp.full(16, v) for v in (1.0, alpha, fk, f0)))
     samples = truth.draw(jax.random.key(0), jax.ShapeDtypeStruct((16, 2**16), jnp.float64), 20.0)
     model = OneOverFNoiseModel.fit(*periodogram(samples, fs=20.0))
+    # no channel is far off, which the averages below could hide
+    assert_allclose(model.alpha, alpha, atol=0.6)
     assert_allclose(jnp.mean(model.alpha), alpha, atol=0.1)
     assert_allclose(jnp.median(model.f0), f0, rtol=0.3)
-    assert_allclose(jnp.mean(model.fk), 0.5, rtol=0.05)
+    assert_allclose(jnp.mean(model.fk), fk, rtol=0.05)
 
 
 def test_fit_bounds_alpha_when_the_spectrum_flattens_under_the_knee():

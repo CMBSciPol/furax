@@ -10,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.custom_derivatives import SymbolicZero
 from jax.experimental import io_callback
-from jax.sharding import SingleDeviceSharding
+from jax.sharding import make_single_device_sharding
 from jaxtyping import Array, Float, Num, PyTree
 
 from furax import AbstractLinearOperator, tree
@@ -396,7 +396,7 @@ def _cg_loop(
                     None,
                     i + 1,
                     x,
-                    sharding=SingleDeviceSharding(jax.devices()[0]),
+                    sharding=make_single_device_sharding(jax.devices()[0]),
                 ),
                 lambda: None,
             )

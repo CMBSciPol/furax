@@ -183,6 +183,11 @@ def test_random_like_sharding_matches_full_like(
     x = {'a': jax.device_put(jnp.ones((n, 2)), NamedSharding(mesh, P('i'))), 'b': jnp.ones(3)}
     if call == 'structure':
         x = fx.tree.as_structure(x)
+        if axis_type == AxisType.Explicit and not mesh_context:
+            # the structure holds the sharding, but not the devices
+            with pytest.raises(ValueError, match='set_mesh'):
+                random_like(x, key_from_seed)
+            return
 
     def both(x):
         return fx.tree.full_like(x, 0), random_like(x, key_from_seed)

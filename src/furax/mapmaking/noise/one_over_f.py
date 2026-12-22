@@ -338,9 +338,8 @@ def _approximate_fit(
     `alpha` and `fk` come from a straight-line fit, in log-log, to the excess `Pxx - sigma**2`
     at the low frequencies where it is positive, with `alpha` at least 1: when the spectrum
     flattens within the band, the line is nearly flat, and a start from it puts `fk` far above
-    the knee, from where the optimizer can run off to `alpha = 0`. If that excess does not fall
-    with frequency, the fit starts instead from a $1/f$ spectrum whose knee is at the lowest
-    frequency used, of logarithm `log_lowest`.
+    the knee, from where the optimizer can run off to `alpha = 0`. With no such frequency,
+    `fk` starts at the lowest frequency used, of logarithm `log_lowest`.
     """
     low = mask & (f < low_f_threshold) & (Pxx > sigma**2)
     weight = low / jnp.maximum(jnp.sum(low), 1)
@@ -352,11 +351,12 @@ def _approximate_fit(
     cov = jnp.sum(weight * (log_f - mean_log_f) * (log_excess - mean_log_excess))
     slope = cov / _positive_or_one(var)
 
+    # a flat or rising excess has its knee above these frequencies: a slope of -1 starts fk there
+    # too, as a start below the knee can end in a local minimum
+    alpha = jnp.maximum(-slope, 1.0)
     # the excess is sigma**2 (fk / f)**alpha, whose log falls linearly in log f, of slope -alpha
-    falling = (jnp.sum(low) >= 2) & (slope < 0)
-    alpha = jnp.where(falling, jnp.maximum(-slope, 1.0), 1.0)
     log_fk_power_law = mean_log_f + (mean_log_excess - 2 * jnp.log(sigma)) / alpha
-    log_fk = jnp.where(falling, log_fk_power_law, log_lowest)
+    log_fk = jnp.where(jnp.any(low), log_fk_power_law, log_lowest)
     return jnp.array([jnp.log(sigma), alpha, log_fk])
 
 

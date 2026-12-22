@@ -569,6 +569,15 @@ def test_spline_drift_basis_is_the_masked_dense_spline():
     assert basis._n_blocks == n_knots + 2  # time-local: its Gram is banded
 
 
+@pytest.mark.parametrize('n', [64, 100, 300])
+def test_spline_drift_basis_with_one_knot_per_sample(n):
+    # the samples fall on the knots, where rounding decides which knot a window starts at
+    t = jnp.arange(n) / 200
+    basis = spline_drift_basis(n, t, jnp.float64)
+    x = jr.normal(jr.key(0), basis.shape)
+    assert_allclose(basis(x), bspline.spline_basis(t, n).T @ x, atol=TOL)
+
+
 def test_spline_drift_is_a_partition_of_unity_on_valid_samples():
     n_samps, n_knots = 300, 10
     t = jnp.linspace(0, 30, n_samps)

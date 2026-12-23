@@ -1,3 +1,5 @@
+from dataclasses import fields
+
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -28,6 +30,7 @@ from furax.mapmaking.templates import (
     zernike_couplings,
 )
 from furax.mapmaking.templates._builders import (
+    _TEMPLATE_KINDS,
     _bin_weights,
     _harmonics,
     _legendre,
@@ -393,6 +396,12 @@ def test_build_templates_splits_explicit_and_implicit():
         for t in [*explicit.values(), *implicit.values()]
     )
     assert required_reader_fields(config) <= set(_data(None))
+
+
+def test_every_template_of_the_config_has_a_builder():
+    """A section without a builder would be ignored silently; the ground template is refused."""
+    sections = {f.name for f in fields(TemplatesConfig) if f.metadata.get('template', True)}
+    assert set(_TEMPLATE_KINDS) == sections - {'ground'}
 
 
 @pytest.mark.parametrize(

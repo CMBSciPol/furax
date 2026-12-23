@@ -1,0 +1,88 @@
+import jax.numpy as jnp
+import pytest
+from numpy.testing import assert_array_equal
+
+from furax.mapmaking import ReaderField
+from furax.mapmaking._tile import _over_flagged, _sample_mask, restrict_streams
+from furax.mapmaking.config import GapsConfig, HealpixConfig, LandscapeConfig, MapMakingConfig
+from furax.obs.stokes import StokesIQU, StokesQU
+
+
+class TestSampleMask:
+    @pytest.mark.parametrize('tail_value', [True, False])
+    def test_pomme_tail_always_masked(self, tail_value: bool):
+        """_sample_mask zeros the tail regardless of whether tail samples are valid.
+
+        True tail:  |F(mask)| = 1 > 0.5/tau → interval_mask False → masked out.
+        False tail: |F(mask)| = 0 < 0.5/tau → interval_mask True, but mask & True = False.
+        """
+        tau, n_det, n_samp = 4, 1, 10  # 2 full intervals + tail of 2
+        mask = jnp.ones((n_det, n_samp), dtype=bool)
+        if not tail_value:
+            mask = mask.at[0, 2 * tau :].set(False)
+
+        config = _pomme_config(tau)
+        result = _sample_mask({'valid_sample_masks': mask}, config)
+
+        assert_array_equal(result[0, 2 * tau :], jnp.zeros(n_samp - 2 * tau, dtype=bool))
+
+    def test_pomme_widens_scanning_mask_to_whole_intervals(self):
+        """An interval partially flagged by the scanning mask is dropped whole.
+
+        The weight must be constant on every interval for it to commute with the Pomme projector,
+        whichever mask flags the samples.
+        """
+        tau, n_det, n_samp = 4, 2, 12  # 3 whole intervals
+        sample_mask = jnp.ones((n_det, n_samp), dtype=bool)
+        scanning = jnp.ones(n_samp, dtype=bool).at[5].set(False)  # one sample of interval 1
+
+        config = _pomme_config(tau)
+        data = {'valid_sample_masks': sample_mask, 'valid_scanning_masks': scanning}
+        result = _sample_mask(data, config)
+
+        expected = jnp.ones((n_det, n_samp), dtype=bool).at[:, tau : 2 * tau].set(False)
+        assert_array_equal(result, expected)
+
+    def test_scanning_mask_applies_without_pomme(self):
+        n_det, n_samp = 2, 6
+        sample_mask = jnp.ones((n_det, n_samp), dtype=bool)
+        scanning = jnp.ones(n_samp, dtype=bool).at[1].set(False)
+        data = {'valid_sample_masks': sample_mask, 'valid_scanning_masks': scanning}
+        result = _sample_mask(data, MapMakingConfig())
+        assert_array_equal(result, sample_mask.at[:, 1].set(False))
+
+
+@pytest.mark.parametrize(
+    ('max_flagged_fraction', 'expected'),
+    [
+        (0.5, [False, False, True, False]),
+        (1.0, [False, False, False, False]),
+    ],
+)
+def test_over_flagged(max_flagged_fraction, expected):
+    """A detector is dropped above the threshold, not at it; the padding does not count.
+
+    The last detector pads the observation: none of its samples is good, but it is not dropped.
+    """
+    n_real, n_padding = 8, 4
+    mask = jnp.ones((4, n_real + n_padding), bool).at[:, n_real:].set(False).at[3].set(False)
+    mask = mask.at[1, :4].set(False).at[2, :5].set(False)  # 4/8 and 5/8 flagged
+    padding = {ReaderField.SAMPLE_DATA: jnp.array([1, n_padding])}
+    config = MapMakingConfig(gaps=GapsConfig(max_flagged_fraction=max_flagged_fraction))
+    over_flagged = _over_flagged(mask, padding, True, config)
+    assert_array_equal(over_flagged, expected)
+
+
+def test_restrict_streams_keeps_the_streams_of_the_map():
+    tod = jnp.arange(30.0).reshape(3, 2, 5)  # (stream, detector, sample)
+    fits = jnp.arange(24.0).reshape(3, 2, 4)  # (stream, detector, parameter)
+    data = {ReaderField.SAMPLE_DATA: StokesIQU.from_array(tod), ReaderField.NOISE_MODEL_FITS: fits}
+    restricted = restrict_streams(data, 'QU')
+    assert isinstance(restricted[ReaderField.SAMPLE_DATA], StokesQU)
+    assert_array_equal(restricted[ReaderField.SAMPLE_DATA].data, tod[1:])
+    assert_array_equal(restricted[ReaderField.NOISE_MODEL_FITS], fits[1:])
+
+
+def _pomme_config(tau: int) -> MapMakingConfig:
+    landscape = LandscapeConfig(stokes='QU', healpix=HealpixConfig())
+    return MapMakingConfig(pomme_tau=tau, landscape=landscape)

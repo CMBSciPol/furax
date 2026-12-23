@@ -5,7 +5,13 @@ import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from furax import MaskOperator
-from furax.mapmaking._gaps import GapSplines, gap_budget, knot_spacing, max_gap_amplitudes
+from furax.mapmaking._gaps import (
+    GapBasisOperator,
+    gap_amplitude_counts,
+    gap_budget,
+    knot_spacing,
+    max_gap_amplitudes,
+)
 from furax.obs.stokes import StokesQU
 from tests.mapmaking.helpers import ranges
 
@@ -36,7 +42,7 @@ def test_counts(spacing: int, n_samples: int) -> None:
     """The flags past `n_samples` pad the TOD: they take no amplitudes."""
     good = _mask()
     expected = sum(AMPLITUDES[spacing])
-    counts = GapSplines(spacing, budget=0).counts(jnp.asarray(good), n_samples)
+    counts = gap_amplitude_counts(jnp.asarray(good), n_samples, spacing)
     tail = AMPLITUDES[spacing][-1] if n_samples == 120 else 0  # channel 1's 20 samples at the end
     assert_array_equal(counts, [expected, expected + tail, 0])
 
@@ -47,12 +53,11 @@ def test_basis_spans_the_gaps_in_packed_slots(spacing: int, n_samples: int) -> N
     """The amplitudes of each gap sum to one on its samples, in the first slots of the channel."""
     good = _mask()
     budget = 70
-    splines = GapSplines(spacing, budget)
     structure = jax.ShapeDtypeStruct(good.shape, jnp.float64)
     mask = MaskOperator.from_boolean_mask(jnp.asarray(good), in_structure=structure)
-    C = splines.basis(mask, n_samples).as_matrix()
+    C = GapBasisOperator.create(mask, n_samples, spacing, budget).as_matrix()
     C = np.asarray(C).reshape(*good.shape, *good.shape[:-1], budget)
-    counts = np.asarray(splines.counts(jnp.asarray(good), n_samples))
+    counts = np.asarray(gap_amplitude_counts(jnp.asarray(good), n_samples, spacing))
 
     # the padding samples are zero
     flagged = ~good & good.any(axis=-1, keepdims=True) & (np.arange(good.shape[-1]) < n_samples)
@@ -72,13 +77,13 @@ def test_basis_of_a_demodulated_tod_has_amplitudes_per_stream() -> None:
     good = jnp.asarray(_mask()[:2])
     structure = StokesQU.structure_for(good.shape, jnp.float64)
     mask = MaskOperator.from_boolean_mask(good, in_structure=structure)
-    splines = GapSplines(3, budget=70)
-    C = splines.basis(mask, good.shape[-1])
+    C = GapBasisOperator.create(mask, good.shape[-1], spacing=3, budget=70)
     assert C.in_structure.shape == (2, *good.shape[:-1], 70)
     amplitudes = jax.random.normal(jax.random.key(0), C.in_structure.shape, jnp.float64)
     tod = C(amplitudes)
     one_stream = jax.ShapeDtypeStruct(good.shape, jnp.float64)
-    alone = splines.basis(MaskOperator.from_boolean_mask(good, in_structure=one_stream), 120)
+    mask = MaskOperator.from_boolean_mask(good, in_structure=one_stream)
+    alone = GapBasisOperator.create(mask, good.shape[-1], spacing=3, budget=70)
     for k, stream in enumerate((tod.q, tod.u)):
         assert_allclose(stream, alone(amplitudes[k]), atol=1e-12)
 
@@ -88,7 +93,7 @@ def test_squared_basis_gives_the_diagonal_of_the_gram() -> None:
     good = _mask()
     structure = jax.ShapeDtypeStruct(good.shape, jnp.float64)
     mask = MaskOperator.from_boolean_mask(jnp.asarray(good), in_structure=structure)
-    C = GapSplines(3, budget=40).basis(mask, good.shape[-1])
+    C = GapBasisOperator.create(mask, good.shape[-1], spacing=3, budget=40).build()
     d = jax.random.uniform(jax.random.key(0), good.shape, jnp.float64, 1, 2)
     dense = np.asarray(C.as_matrix()).reshape(good.size, -1)
     expected = np.diag(dense.T @ (np.ravel(d)[:, None] * dense))
@@ -109,7 +114,7 @@ def test_gap_budget_fits_every_mask(spacing: int, layout: str) -> None:
         good[1 : 2 * n_flagged : 2] = False
     else:  # one gap up to the padding
         good[n_read - n_flagged : n_read] = False
-    count = int(GapSplines(spacing, budget).counts(jnp.asarray(good), n_read))
+    count = int(gap_amplitude_counts(jnp.asarray(good), n_read, spacing))
     assert count <= budget
 
 
@@ -127,7 +132,7 @@ def test_max_gap_amplitudes_leaves_out_the_detectors_dropped() -> None:
 def test_max_gap_amplitudes_counts_as_the_splines(spacing: int, n_samples: int) -> None:
     """The count from the observation's own samples is that of the splines of its padded mask."""
     good = _mask()
-    counts = GapSplines(spacing, 0).counts(jnp.asarray(good), n_samples)
+    counts = gap_amplitude_counts(jnp.asarray(good), n_samples, spacing)
     probed = max_gap_amplitudes(ranges(good[:, :n_samples]), spacing, max_flagged_fraction=1.0)
     assert probed == int(counts.max())
 

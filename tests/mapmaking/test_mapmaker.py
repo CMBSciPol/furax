@@ -13,6 +13,7 @@ from numpy.testing import assert_allclose, assert_array_equal
 
 from furax.core._base import structure_equal
 from furax.mapmaking import AbstractLazyObservation, MapMakingConfig, MultiObservationMapMaker
+from furax.mapmaking._gaps import knot_spacing, max_gap_amplitudes
 from furax.mapmaking._reader import detector_tile_structure
 from furax.mapmaking.config import (
     ExplicitGapsConfig,
@@ -42,9 +43,9 @@ from tests.mapmaking.helpers import (
     GapProbingLazyGroundObservation,
     GappyLazyGroundObservation,
     ProbeFailingLazyObservation,
-    accumulate,
     assert_same_map,
     furax_records,
+    model_of,
 )
 
 # Skip tests for interfaces that are not installed
@@ -104,23 +105,23 @@ def test_model_matches_the_reader_and_the_landscape(stokes, demodulated):
     observations = [FakeLazyObservation(seed=i) for i in range(2)]
     maker = MultiObservationMapMaker(_config('healpix', stokes, demodulated)).prepare(observations)
     (bucket,) = maker.layout.buckets
-    (reader,) = maker.readers
+    reader = maker.data.buckets[0].reader
     assert reader.count == len(observations)
-    tiles = accumulate(maker).buckets[0]
+    tiles = model_of(maker).tiles[0]
     assert tiles.size == bucket.n_tiles
-    model = tiles.template.model
-    # structures compared ignoring sharding (the model is built sharded inside shard_map)
-    assert structure_equal(model.map_structure, maker.landscape.structure)
-    # the samples are read in float32, and cast to the dtype of the model
+    template = tiles.template
+    # structures compared ignoring sharding (the template is built sharded inside shard_map)
+    assert structure_equal(template.H.in_structure, maker.landscape.structure)
+    # the samples are read in float32, and cast to the dtype of the template
     tile, _ = detector_tile_structure(reader.out_structure, bucket.tile_size)
-    dtype = model.tod_format.dtype
+    dtype = template.tod_format.dtype
     expected = jax.tree.map(lambda s: jax.ShapeDtypeStruct(s.shape, dtype), tile['sample_data'])
-    assert structure_equal(model.tod_format.structure, expected)
+    assert structure_equal(template.tod_format.structure, expected)
     # a single white noise model covers both paths; on a demodulated TOD, its per-detector sigma
     # carries the stream axis (after the tile axis of the accumulation)
-    assert isinstance(model.noise_model, WhiteNoiseModel)
+    assert isinstance(template.noise_model, WhiteNoiseModel)
     if demodulated:
-        assert tiles.stacked.model.noise_model.sigma.shape[1] == len(stokes)
+        assert tiles.stacked.noise_model.sigma.shape[1] == len(stokes)
 
 
 def test_one_mapmaker_maps_successive_datasets():
@@ -190,9 +191,9 @@ class TestFailedObservations:
         ]
         config = _config('healpix', 'IQU', max_buckets=3)
         maker = MultiObservationMapMaker(config).prepare(observations)
-        assert maker._catalog.probe_failed.tolist() == [True, False, False]
-        assert maker._probe_shapes[0] == maker._probe_shapes[2]
-        row = maker._catalog.to_table().row(0, named=True)
+        assert maker.data.plan.catalog.probe_failed.tolist() == [True, False, False]
+        assert maker.data.plan.buffer_shapes[0] == maker.data.plan.buffer_shapes[2]
+        row = maker.data.plan.catalog.to_table({}).row(0, named=True)
         assert not row['loaded']
         assert row['probed_samples'] == 0
         assert row['error'] == 'probe failed: RuntimeError: simulated shape-probe failure'
@@ -218,7 +219,7 @@ class TestBuckets:
         assert 1 <= len(layout.buckets) <= max_buckets
         covered = sorted(int(i) for b in layout.buckets for i in b.observations)
         assert covered == list(range(len(self.N_SAMPLES)))
-        for bucket, reader in zip(layout.buckets, maker.readers, strict=True):
+        for bucket, reader in ((d.bucket, d.reader) for d in maker.data.buckets):
             assert reader.count == bucket.n_observations
             assert bucket.n_tiles % jax.device_count() == 0
             # each reader pads to its own bucket's envelope, not the dataset's largest
@@ -245,12 +246,13 @@ class TestBuckets:
         config.fft_friendly_sample_count = True
         observations = [FakeLazyObservation(seed=i, n_samples=n) for i, n in enumerate((97, 121))]
         maker = MultiObservationMapMaker(config).prepare(observations)
-        assert [shape.sample_count for shape in maker._probe_shapes] == [97, 121]
-        for bucket, reader in zip(maker.layout.buckets, maker.readers, strict=True):
+        probes = maker.data.plan.catalog.probes
+        assert [probes[i].shape.sample_count for i in range(2)] == [97, 121]
+        for bucket, reader in ((d.bucket, d.reader) for d in maker.data.buckets):
             n_samples = bucket.envelope.sample_count
             assert n_samples in (100, 125)
             assert reader.out_structure['sample_data'].shape[-1] == n_samples
-        accumulate(maker)
+        model_of(maker)
 
     def test_bucket_envelope_covers_toeplitz_support(self):
         config = _correlated_config(correlation_length=64)
@@ -258,7 +260,7 @@ class TestBuckets:
         observations.extend(GappyLazyGroundObservation(seed=i, n_samples=256) for i in (1, 2))
         maker = MultiObservationMapMaker(config).prepare(observations)
         assert min(bucket.envelope.sample_count for bucket in maker.layout.buckets) >= 64
-        accumulate(maker)
+        model_of(maker)
 
     def test_bucket_envelope_covers_pomme_support(self):
         config = _config('healpix', 'QU', pomme_tau=64, max_buckets=3)
@@ -266,7 +268,7 @@ class TestBuckets:
         observations.extend(FakeLazyObservation(seed=i, n_samples=256) for i in (1, 2))
         maker = MultiObservationMapMaker(config).prepare(observations)
         assert min(bucket.envelope.sample_count for bucket in maker.layout.buckets) >= 64
-        accumulate(maker)
+        model_of(maker)
 
 
 def test_two_level_preconditioner_solves_the_same_system():
@@ -464,9 +466,9 @@ class TestGapTreatmentMapMaker:
             MultiObservationMapMaker(self._explicit_config(probe)).prepare(observations)
             for probe in (False, True)
         ]
-        splines = [[g for g in maker._gap_splines if g is not None] for maker in makers]
-        assert all(g.spacing == 4 for g in splines[0] + splines[1])  # 0.04 s at 100 Hz
-        generic, probed = ([g.budget for g in gaps] for gaps in splines)
+        generic, probed = (
+            [b.envelope.gap_amplitude_count for b in maker.layout.buckets] for maker in makers
+        )
         assert all(p < g for p, g in zip(probed, generic, strict=True))
         maps = [maker.make_maps() for maker in makers]
         assert maps[1].observations is not None
@@ -480,12 +482,45 @@ class TestGapTreatmentMapMaker:
         for probe, fraction in [(False, 1.0), (True, 1.0), (True, 0.5)]:
             config = self._explicit_config(probe)
             config.gaps.max_flagged_fraction = fraction
-            (splines,) = MultiObservationMapMaker(config).prepare(observations)._gap_splines
-            assert splines is not None
-            budgets.append(splines.budget)
+            (bucket,) = MultiObservationMapMaker(config).prepare(observations).layout.buckets
+            budgets.append(bucket.envelope.gap_amplitude_count)
         assert budgets[0] == 1024
         # the probed flags are below the threshold: it does not change the budget they need
         assert budgets[1] == budgets[2] < 1024
+
+    def test_gap_amplitudes_fit_the_knot_spacing_of_the_run(self):
+        """Rates that agree may round to different knot spacings: the closest is that of the run.
+
+        An observation whose probe failed is not read, and has no gaps.
+        """
+        rates = (100.9, 100.0)
+        config = self._explicit_config(probe=True)
+        config.gaps.explicit.resolution = 0.045
+        assert [knot_spacing(0.045, rate) for rate in rates] == [5, 4]
+        observations = [
+            GapProbingLazyGroundObservation(seed=i, sample_rate=rate)
+            for i, rate in enumerate(rates)
+        ]
+        failing = ProbeFailingLazyObservation(seed=2)
+        run = MultiObservationMapMaker(config).prepare([*observations, failing])
+        counts = {
+            spacing: [
+                max_gap_amplitudes(obs.probe(good_ranges=True).good_ranges, spacing, 0.5)
+                for obs in observations
+            ]
+            for spacing in (4, 5)
+        }
+        assert counts[4][0] > counts[5][0]  # those counted at its own spacing would not fit
+        assert [s.gap_amplitude_count for s in run.data.plan.buffer_shapes] == [*counts[4], 1]
+        assert run.data.plan.sample_rate == 100.0
+
+    @pytest.mark.parametrize('treatment', [GapTreatment.EXPLICIT, GapTreatment.MASK])
+    def test_different_sample_rates_are_refused(self, treatment):
+        """Rates apart by more than the tolerance raise, whenever the probes report them."""
+        # their probes report the rate even when it is not requested
+        observations = [FailingLazyObservation(sample_rate=rate) for rate in (200.0, 100.0)]
+        with pytest.raises(ValueError, match='100 Hz and .* 200 Hz'):
+            MultiObservationMapMaker(self._config(treatment)).prepare(observations)
 
     def test_explicit_gaps_need_the_probed_sample_rate(self):
         class RatelessObservation(GapProbingLazyGroundObservation):
@@ -493,9 +528,8 @@ class TestGapTreatmentMapMaker:
                 return super().probe(*args, **kwargs)._replace(sample_rate=None)
 
         config = self._explicit_config(probe=False)
-        maker = MultiObservationMapMaker(config).prepare([RatelessObservation(seed=0)])
         with pytest.raises(ValueError, match='sample rate'):
-            _ = maker._gap_splines
+            MultiObservationMapMaker(config).prepare([RatelessObservation(seed=0)])
 
     def test_detectors_over_the_gap_budget_are_dropped(self):
         """An underestimating probe drops the detectors it does not fit, and counts them."""

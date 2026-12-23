@@ -246,6 +246,7 @@ class TileBucket:
             tile_size,
             max(shapes[i].sample_count for i in observations),
             max(shapes[i].interval_count for i in observations),
+            max(shapes[i].gap_amplitude_count for i in observations),
         )
         return cls(
             segment_observations,

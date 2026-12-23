@@ -2,19 +2,18 @@ import numpy as np
 
 from furax.mapmaking import ObservationBufferShape as Shape
 from furax.mapmaking._catalog import ObservationCatalog, detector_table, gather_rows
-from furax.mapmaking._catalog import ProbeRecord as Probe
+from furax.mapmaking._observation import ObservationProbe as Probe
 from furax.mapmaking._reader import ObservationRecord
 
 
-def test_observation_catalog_keeps_the_probes_and_replaces_the_reads():
+def test_observation_catalog_joins_the_probes_and_the_reads():
     probes = {0: Probe(Shape(2, 100)), 1: 'RuntimeError: no file', 2: Probe(Shape(3, 50))}
     catalog = ObservationCatalog(['a', 'b', 'c'], probes)
     assert catalog.probe_failed.tolist() == [False, True, False]
 
     reads = {0: ObservationRecord('a0', ['d0', 'd1'], n_samples=90, load_seconds=1.5), 2: 'OSError'}
-    catalog.reads = reads
     dropped = np.array([[True, True], [False, False], [False, False]])
-    table = catalog.to_table({'over_flagged': dropped, 'over_gap_budget': ~dropped})
+    table = catalog.to_table(reads, {'over_flagged': dropped, 'over_gap_budget': ~dropped})
     assert table['name'].to_list() == ['a0', 'b', 'c']  # as read, or as given
     assert table['over_flagged'].to_list() == [2, 0, 0]
     assert table['over_gap_budget'].to_list() == [0, 2, 2]
@@ -28,14 +27,12 @@ def test_observation_catalog_keeps_the_probes_and_replaces_the_reads():
         'probe failed: RuntimeError: no file',
         'load failed: OSError',
     ]
-    assert catalog.failures() == [
+    assert catalog.failures(reads) == [
         ('b', 'probe failed: RuntimeError: no file'),
         ('c', 'load failed: OSError'),
     ]
 
-    # a new pass replaces the reads of the previous one
-    catalog.reads = {}
-    assert catalog.to_table()['loaded'].to_list() == [False, False, False]
+    assert catalog.to_table({})['loaded'].to_list() == [False, False, False]
 
 
 def test_detector_frame_follows_the_detector_axis():

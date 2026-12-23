@@ -7,14 +7,14 @@ per sample when that is fewer. A short gap is then a constant, a long one a cubi
 
 The amplitudes of a channel are packed one gap after the other in a static `budget` of slots:
 under jit their count, set by the flags, is a runtime value. A channel needing more amplitudes
-than the budget is dropped (see [`GapSplines.counts`][]).
+than the budget is dropped (see [`gap_amplitude_counts`][]).
 
 The samples padding a TOD to the length of its bucket are not data: they are neither good nor
 flagged, and take no amplitudes.
 """
 
 import math
-from dataclasses import dataclass, field, replace
+from dataclasses import field, replace
 from typing import Any, NamedTuple, Self
 
 import jax
@@ -22,43 +22,22 @@ import jax.numpy as jnp
 import numpy as np
 from jaxtyping import Array, Bool, Float, Int, PyTree
 
-from furax import AbstractLinearOperator, MaskOperator
+from furax import AbstractLinearOperator, DiagonalOperator, MaskOperator, tree
 from furax.math.bspline import cardinal_bspline
 
 from ._observation import SampleRanges
 
 
-@dataclass(frozen=True)
-class GapSplines:
-    """The spline model of the gaps of a tile."""
+def gap_amplitude_counts(
+    good: Bool[Array, '... samp'], n_samples: Int[Array, ''] | int, spacing: int
+) -> Int[Array, '...']:
+    """The number of gap amplitudes each channel needs, from its mask of good samples.
 
-    spacing: int
-    """The knot spacing $r$, in samples; 1 for one amplitude per flagged sample."""
-    budget: int
-    """The number of amplitude slots of each channel."""
-
-    def counts(
-        self, good: Bool[Array, '... samp'], n_samples: Int[Array, ''] | int
-    ) -> Int[Array, '...']:
-        """The number of amplitudes each channel needs, from its mask of good samples.
-
-        Only the first `n_samples` samples are data, those after them padding. A channel without
-        good samples has no gaps: it carries no data, so its flagged samples need no model.
-        """
-        return jnp.sum(
-            _GapLayout.create(_flagged(good, n_samples), self.spacing).amplitudes, axis=-1
-        )
-
-    def basis(self, mask: MaskOperator, n_samples: Int[Array, ''] | int) -> 'GapSplineOperator':
-        """The basis $C$ of the gaps of the mask $M$ of the good samples of a TOD.
-
-        Only the first `n_samples` samples are data, those after them padding. Each channel of
-        the TOD has amplitudes of its own, even the streams of a demodulated TOD, which share the
-        mask of their detector.
-        """
-        # the mask as stored: the streams sharing it share their layout, built once
-        good = jax.tree.leaves(mask.to_boolean_mask())[0]
-        return GapSplineOperator.create(_flagged(good, n_samples), self.spacing, self.budget, mask)
+    Only the first `n_samples` samples are data, those after them padding. A channel without good
+    samples has no gaps: it carries no data, so its flagged samples need no model. The knots are
+    every `spacing` samples.
+    """
+    return jnp.sum(_GapLayout.create(_flagged(good, n_samples), spacing).amplitudes, axis=-1)
 
 
 def knot_spacing(resolution: float, sample_rate: float) -> int:
@@ -86,7 +65,7 @@ def max_gap_amplitudes(good: SampleRanges, spacing: int, max_flagged_fraction: f
     """The most amplitudes the explicit gaps of a detector kept need, from the good ranges of all.
 
     It counts on the host, from the good ranges an observation's probe reports, what
-    [`GapSplines.counts`][] counts with knots every `spacing` samples. The detectors with more
+    [`gap_amplitude_counts`][] counts with knots every `spacing` samples. The detectors with more
     than `max_flagged_fraction` of their samples flagged are left out, as they are dropped, and so
     are those without good samples, which have no gaps.
     """
@@ -175,22 +154,49 @@ class GapBasisOperator(AbstractLinearOperator):
 
     [`GapSplineOperator`][] holds several values per sample, which this holds none of: a tile
     keeps its mask, and builds the basis of its gaps only to apply it.
+
+    Each channel of the TOD has amplitudes of its own, even the streams of a demodulated TOD, which
+    share the mask of their detector.
     """
 
     mask: MaskOperator
     """The mask $M$ of the good samples."""
-    n_samples: Int[Array, '']
+    n_samples: Int[Array, ''] | int
     """The number of samples of the observation, before those padding it."""
-    gaps: GapSplines = field(metadata={'static': True})
-    """The spline model of the gaps."""
+    spacing: int = field(metadata={'static': True})
+    """The knot spacing $r$, in samples; 1 for one amplitude per flagged sample."""
+    budget: int = field(metadata={'static': True})
+    """The number of amplitude slots of each channel."""
 
     @classmethod
-    def create(cls, gaps: GapSplines, mask: MaskOperator, n_samples: Int[Array, '']) -> Self:
-        """The basis of the gaps of `mask`, as [`GapSplines.basis`][] builds it."""
-        return cls(mask, n_samples, gaps, in_structure=_amplitude_structure(mask, gaps.budget))
+    def create(
+        cls, mask: MaskOperator, n_samples: Int[Array, ''] | int, spacing: int, budget: int
+    ) -> Self:
+        """The basis of the gaps of `mask`, with knots every `spacing` samples."""
+        structure = _amplitude_structure(mask, budget)
+        return cls(mask, n_samples, spacing, budget, in_structure=structure)
+
+    def build(self) -> GapSplineOperator:
+        """The basis with the splines under each sample held."""
+        # the mask as stored: the streams sharing it share their layout, built once
+        good = jax.tree.leaves(self.mask.to_boolean_mask())[0]
+        flagged = _flagged(good, self.n_samples)
+        return GapSplineOperator.create(flagged, self.spacing, self.budget, self.mask)
 
     def mv(self, x: Array) -> PyTree[Array]:
-        return self.gaps.basis(self.mask, self.n_samples).mv(x)
+        return self.build()(x)
+
+
+def gap_preconditioner(C: GapBasisOperator, white: AbstractLinearOperator) -> DiagonalOperator:
+    r"""The inverse of the diagonal of the Gram $C^\top D C$ of the gap amplitudes.
+
+    $D$ is the `white` inverse noise. The inverse is amplitude-sized, while the basis it comes from
+    is TOD-sized: it is worth computing once.
+    """
+    diagonal = C.build().squared().T(white(tree.ones_like(white.in_structure)))
+    usable = diagonal > 0  # the slots past the amplitudes of a detector are unused
+    inverse = jnp.where(usable, 1 / jnp.where(usable, diagonal, 1), 1)
+    return DiagonalOperator(inverse, in_structure=C.in_structure)
 
 
 def _amplitude_structure(mask: MaskOperator, budget: int) -> jax.ShapeDtypeStruct:

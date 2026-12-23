@@ -1,258 +1,168 @@
-"""The pass over the data: what each detector tile contributes to the system, and its buckets.
+"""A pass over the data: what it computes on a tile and an observation, and how it is run.
 
-The mapmaker reads its observations once, a bucket at a time. Each detector tile of a bucket goes
-through [`tile_kernel`][], which builds the tile's model and returns its hit map and map RHS, summed
-over the tiles, the right-hand side of its amplitudes, its share of the Gram of the templates its
-observation's detectors share, and the [`Tile`][furax.mapmaking._bucket.Tile] the normal system
-keeps. The engine combines them over the tiles as [`TILE_REDUCTIONS`][] says, and
-[`bucket_tiles`][] makes the tiles of the bucket a stacked ensemble.
+A pass is described by a [`TilePass`][]: functions of one detector tile and of one observation,
+which know nothing of how the run splits the data. [`BucketData.run`][] runs it over the
+observations of a bucket, one tile per device at a time, and [`run_on_observation`][] on a single
+observation read whole.
 """
 
 from collections.abc import Callable
-from dataclasses import replace
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import jax
-import jax.numpy as jnp
-from fastquat import Quaternion
-from jaxtyping import Array, PyTree
+from jaxtyping import PyTree
 
-from furax import AbstractLinearOperator, DiagonalOperator
 from furax.core import Policy, StackedEnsemble, lift, map_reduce
-from furax.obs.landscapes import StokesLandscape
-from furax.obs.pointing import PointingOperator
-from furax.obs.stokes import Stokes, StokesI, StokesType
 
-from ._bucket import AMPLITUDE_KINDS, GAPS, AmplitudeKind, Tile
-from ._gaps import GapSplines
-from ._injection import inject, unpadded
-from ._model import (
-    SHARED_TEMPLATES,
-    TEMPLATES,
-    TemplateBundle,
-    TemplateKind,
-    TileModel,
-    acquisition_operator,
-    assemble_templates,
-    restrict_streams,
-)
-from ._observation import ReaderField
-from .config import InjectionMode, MapMakingConfig
+from ._reader import ObservationReader, tile_reads
 from .layout import TileBucket, TilePlacement
-from .templates import TemplateOperator
-from .templates.gram import factor
-from .weight import WeightOperator
-
-TILE_REDUCTIONS = (
-    'sum',  # the hit map
-    'sum',  # the map RHS
-    # the right-hand side of each kind of amplitudes, held where they are
-    {
-        kind: 'segment_sum' if holder == 'observation' else 1
-        for kind, holder in AMPLITUDE_KINDS.items()
-    },
-    # the templates an observation's detectors share: a Gram summed over its tiles, paired with
-    # its coarse amplitudes, which follow from the bases alone, the same in every tile, and the
-    # operator, kept as the tile's own
-    ('segment_sum', 'segment', 'auto'),
-    # what the tiles of an observation share (boresight pointing, bases of the shared templates,
-    # ...) is kept once per segment, the rest per tile
-    'auto',
-)
-"""How the engine combines the outputs of [`tile_kernel`][] over the tiles of a bucket (see
-`map_reduce`): the hit map and the map RHS are summed, and the rest is kept where it lives, per
-tile or per observation."""
 
 
-def tile_kernel(
-    config: MapMakingConfig, landscape: StokesLandscape, gaps: GapSplines | None = None
-) -> Callable[[tuple[Any, Any, Array], StokesType | None], tuple[Any, ...]]:
-    r"""The kernel of the pass over a bucket: the contribution of one detector tile.
+class Contribution(NamedTuple):
+    """What a tile gives to a pass: the field an output is in says how it combines over the tiles.
 
-    The member is one tile's read, the triple `(data, padding, use)` restricted to the tile's
-    detectors; the sky to inject, if any, is a shared input that every member receives whole.
-    The kernel returns, in the order of [`TILE_REDUCTIONS`][]:
+    Each field is a pytree of arrays, `None` if the pass has no such output.
+    """
 
-    - the hit map of the tile's good samples;
-    - its share of the map RHS, $H^\top W' d$;
-    - the right-hand side of its amplitudes, keyed by each kind of `AMPLITUDE_KINDS`, `None` for a
-      kind absent: its template RHS $T^\top W' d$, its share of that of the templates its
-      observation's detectors share, and its gap RHS $C^\top N^{-1} M d$;
-    - the templates its observation's detectors share: its share of their Gram, their coarse
-      amplitudes and their operator, `(None, None, None)` without them. The Gram is factored once
-      summed over the tiles;
-    - the [`Tile`][furax.mapmaking._bucket.Tile], without the templates its observation's
-      detectors share.
+    total: PyTree[Any] = None
+    """Summed over all the tiles."""
+    summed: PyTree[Any] = None
+    """Summed over the tiles of an observation."""
+    common: PyTree[Any] = None
+    """The same for every tile of an observation."""
+    tile: PyTree[Any] = None
+    """The tile's own. The arrays that do not depend on the tile are found and held once per
+    observation, or once for the bucket."""
+
+
+_REDUCTIONS = Contribution('sum', 'segment_sum', 'segment', 'auto')
+"""How `map_reduce` combines each field, the segments being the observations."""
+
+
+@dataclass(frozen=True)
+class TilePass:
+    """A computation over the data, as functions of one tile and of one observation."""
+
+    kernel: Callable[..., Contribution]
+    """From `(read, inputs, *shared)` to what the tile gives. `read` is the triple `(data, padding,
+    use)`: the fields read for the detectors of the tile, their padding widths, and whether the
+    tile contributes. `inputs` is the tile's entry of the results of an earlier pass, `None`
+    without; `shared` is the same for every tile."""
+
+    finish: Callable[[Any, Any], Any]
+    """From the `summed` and `common` fields of an observation to its result. It is not called when
+    the tiles give neither."""
+
+    join: Callable[[Any, Any], Any]
+    """From the `tile` field of a tile and the result of its observation to the tile's result. It
+    is not called when the observations have none."""
+
+
+class PassResult(NamedTuple):
+    """The results of a pass.
+
+    Those of a bucket are ensembles over its tiles, which can be the `inputs` of another pass over
+    it. Those of a single observation are plain values.
+    """
+
+    total: Any
+    """The sum over the tiles."""
+    observation: Any
+    """What [`TilePass.finish`][] gives for each observation; `None` if it was not called."""
+    tiles: Any
+    """What each tile gives, once joined with the result of its observation."""
+
+
+@dataclass(frozen=True)
+class BucketData:
+    """The data of a bucket: its observations, read each time a pass is run over them."""
+
+    bucket: TileBucket
+    """How the observations are split into tiles and laid out over the devices."""
+    reader: ObservationReader[Any]
+    """The reader of the observations, in the order of their indices."""
+    sample_rate: float | None
+    """The sample rate of the run, in Hz: the lowest probed; `None` if none was."""
+    placement: TilePlacement
+    """The placement of the tiles on the devices."""
+    prefetch: bool
+    """Whether to read the next observations while the devices compute on the current ones."""
+
+    def run(
+        self, tile_pass: TilePass, *shared: Any, inputs: StackedEnsemble | None = None
+    ) -> PassResult:
+        """Run a pass over the tiles of the bucket.
+
+        Each device evaluates one tile at a time. An observation is read once, when its first tile
+        is, and held on the host until its last tile has been read, so only one observation per
+        device is in memory at a time. The processes need not keep in step until the sum over the
+        devices at the end. The results land sharded over the tiles and the observations.
+
+        This method must run under `jax.set_mesh(placement.mesh)`.
+
+        Args:
+            tile_pass: The pass.
+            *shared: The arguments its kernel receives whole for every tile.
+            inputs: What its kernel receives for each tile: the `tiles` or the `observation` of an
+                earlier pass over this bucket.
+        """
+        self.reader.reset_failures()  # fresh pass: drop failures recorded by any previous read
+        members = tile_reads(self.bucket, self.reader, self.placement.axis, self.prefetch)
+        if inputs is not None:
+            members = members.zip(inputs.stacked, inputs.axes, inputs.strides)
+
+        def kernel(member, *shared):
+            read, entry = (member, None) if inputs is None else member
+            return tile_pass.kernel(read, entry, *shared)
+
+        outputs, resolved = map_reduce(kernel, members, _REDUCTIONS, *shared)
+        # the kinds the leaves resolved to are their strides
+        tiles = self._ensemble(outputs.tile, resolved.tile)
+        if not jax.tree.leaves((outputs.summed, outputs.common)):
+            return PassResult(outputs.total, None, tiles)
+        observation = self._finish(tile_pass, outputs.summed, outputs.common)
+        # structural if `join` is: the tiles then keep their leaves and strides
+        return PassResult(outputs.total, observation, lift(tile_pass.join, tiles, observation))
+
+    def _finish(self, tile_pass: TilePass, summed: Any, common: Any) -> StackedEnsemble:
+        """The result of each observation, computed on the device that holds it.
+
+        It is an ensemble over the tiles, each tile reading the entry of its observation.
+        """
+        segments = StackedEnsemble(
+            self.bucket.n_segments, (summed, common), policy=Policy(axis=self.placement.axis)
+        )
+        results, kinds = map_reduce(lambda member: tile_pass.finish(*member), segments, 'auto')
+        # stacked over the segments, a result is one per observation among the tiles; the shared
+        # leaves, of kind None, stay None
+        return self._ensemble(results, jax.tree.map(lambda _: 'segment', kinds))
+
+    def _ensemble(self, stacked: Any, strides: Any) -> StackedEnsemble:
+        """An ensemble over the tiles of the bucket."""
+        return StackedEnsemble(
+            self.bucket.n_tiles,
+            stacked,
+            strides,
+            policy=Policy(axis=self.placement.axis),
+            owner=self.placement.shard(self.bucket.owner),
+            segments=self.bucket.n_segments,
+        )
+
+
+def run_on_observation(
+    tile_pass: TilePass, read: tuple[Any, Any, Any], *shared: Any, inputs: Any = None
+) -> PassResult:
+    """Run a pass on one observation, its detectors in a single tile.
 
     Args:
-        config: The mapmaking configuration.
-        landscape: The landscape of the maps.
-        gaps: The spline model of the explicit gaps of the bucket, if any.
+        tile_pass: The pass.
+        read: The observation, as [`ObservationReader.read`][] returns it.
+        *shared: The shared arguments of the kernel.
+        inputs: The result of an earlier pass on this observation.
     """
-    sky_landscape = landscape.with_stokes(config.read_stokes)
-    replaces = config.injection is not None and config.injection.mode == InjectionMode.REPLACE
-
-    def kernel(member, sky):
-        data, padding, use = member
-        # The TOD is read in float32, whatever the pipeline's dtype
-        tod = jax.tree.map(lambda x: x.astype(config.dtype), data[ReaderField.SAMPLE_DATA])
-        data = {**data, ReaderField.SAMPLE_DATA: tod}
-        if sky is not None:  # the samples to inject into, per detector
-            shape = jax.tree.leaves(tod)[0].shape
-            H = acquisition_operator(data, config, sky_landscape)
-            data = inject(H, sky, data, unpadded(padding, shape), replaces)
-        return _contribution(data, padding, use, config, landscape, gaps)
-
-    return kernel
-
-
-def bucket_tiles(
-    shared: tuple[Any, Any, Any],
-    tile: Tile,
-    resolved: tuple[Any, ...],
-    bucket: TileBucket,
-    placement: TilePlacement,
-    config: MapMakingConfig,
-) -> StackedEnsemble:
-    """The tiles of a bucket, from the outputs of [`tile_kernel`][] combined over the pass.
-
-    Each leaf of the tiles is held as the engine combined it: per tile, per segment, or once for
-    the bucket. The Grams of the templates the detectors of an observation share are factored
-    here, once summed over its tiles, on the device that holds the observation, and the templates
-    joined to its tiles.
-
-    Args:
-        shared: The templates the detectors of each observation share, as the kernel returns them.
-        tile: The tiles.
-        resolved: How each output of the kernel was combined, as `map_reduce` resolves it.
-        bucket: The bucket.
-        placement: The placement of its tiles on the devices.
-        config: The mapmaking configuration.
-    """
-    *_, (_, _, operator_kinds), tile_kinds = resolved
-    tiles = StackedEnsemble(
-        bucket.n_tiles,
-        tile,
-        tile_kinds,  # the kinds the leaves resolved to are their strides
-        policy=Policy(axis=placement.axis),
-        owner=placement.shard(bucket.owner),
-        segments=bucket.n_segments,
-    )
-    gram, coarse, operator = shared
-    if gram is None:
-        return tiles
-    operators = replace(tiles, stacked=operator, strides=operator_kinds, axes=0)
-    inverses = _factor_shared_gram(gram, coarse, tiles, config)
-    # structural: each ensemble keeps its leaves and strides, the inverses one per segment
-    joined = lift(_with_shared_templates, tiles, operators, inverses)
-    return joined
-
-
-def _contribution(
-    data: dict[str, Any],
-    padding: Any,
-    use: Array,
-    config: MapMakingConfig,
-    landscape: StokesLandscape,
-    gaps: GapSplines | None,
-) -> tuple[Any, ...]:
-    """The contribution of one tile."""
-    temperature = None
-    if config.read_stokes != landscape.stokes:
-        # The extra streams read, the I one for the T2P template, stay out of the model
-        temperature = data[ReaderField.SAMPLE_DATA].i
-        data = restrict_streams(data, landscape.stokes)
-    tod = data[ReaderField.SAMPLE_DATA]
-    # Padding/failed observations contribute nothing
-    model = TileModel.create(data, padding, config, landscape, use, gaps)
-
-    # Hit map = nearest-neighbour coverage of the sample mask
-    hit_pointing = PointingOperator.create(
-        landscape,
-        Quaternion.from_array(data[ReaderField.Q_SKY_BORE]),
-        Quaternion.from_array(data[ReaderField.Q_BORE_DET]),
-    ).as_stokes_i(interpolate=False)
-    # Read the mask directly: M(ones) = M.to_boolean_mask()
-    masked_tod = model.M.to_boolean_mask()
-    # The mask is (ndet, nsamp) even in the demodulated case (all streams share the same)
-    masked = masked_tod.data if isinstance(masked_tod, Stokes) else masked_tod
-    hits = jnp.int64(hit_pointing.T(StokesI(masked)).i)
-
-    implicit = templates = shared = None
-    if config.use_templates:
-        implicit, templates, shared = assemble_templates(data, config, model, temperature)
-    wd = model.deprojected_weight(implicit)(tod)
-    map_rhs = model.H.T(wd)
-    rhs: dict[AmplitudeKind, Any] = dict.fromkeys(AMPLITUDE_KINDS)
-    gap_preconditioner = None
-    shared_outputs = (None, None, None)
-    if templates is not None:
-        rhs[TEMPLATES] = templates.operator.T(wd)
-    if shared is not None:
-        operator, gram = shared
-        rhs[SHARED_TEMPLATES] = operator.T(wd)
-        shared_outputs = (replace(gram, coarse=None), gram.coarse, operator)
-    if model.gaps is not None:
-        rhs[GAPS], gap_preconditioner = _gap_system(model, tod)
-    # the shared templates join the tiles once their Gram is factored (see `bucket_tiles`)
-    explicit: dict[TemplateKind, TemplateBundle | None] = {
-        TEMPLATES: templates,
-        SHARED_TEMPLATES: None,
-    }
-    tile = Tile(model, implicit, explicit, gap_preconditioner)
-    return hits, map_rhs, rhs, shared_outputs, tile
-
-
-def _gap_system(model: TileModel, tod: PyTree[Array]) -> tuple[Array, DiagonalOperator]:
-    r"""The gap RHS $C^\top N^{-1} M d$ of a tile, and the preconditioner of its gap amplitudes.
-
-    The preconditioner is the inverse of the diagonal of their white-noise Gram $C^\top D C$.
-    """
-    assert isinstance(model.W, WeightOperator) and model.gaps is not None
-    C = model.gap_basis()
-    diagonal = C.squared().T(model.diag_W().weight(model.tod_format.ones()))
-    usable = diagonal > 0  # the slots past the amplitudes of a detector are unused
-    rhs = C.T(model.W.weight(model.M(tod)))
-    inverse = jnp.where(usable, 1 / jnp.where(usable, diagonal, 1), 1)
-    return rhs, DiagonalOperator(inverse, in_structure=C.in_structure)
-
-
-def _factor_shared_gram(
-    gram: Any, coarse: Any, tiles: StackedEnsemble, config: MapMakingConfig
-) -> StackedEnsemble:
-    """The inverse of the Gram of the shared templates of each observation, and its ridge.
-
-    The Gram is summed over the tiles of the observation, paired with its coarse amplitudes, and
-    factored on the device that holds the observation, one observation per round. The inverse is
-    returned as an ensemble of `tiles`, each tile reading that of its observation.
-    """
-    assert config.templates is not None  # a shared Gram comes with templates
-    assert tiles.segments is not None  # the tiles are grouped by observation
-    regularization = config.templates.regularization
-    ensemble = StackedEnsemble(
-        tiles.segments, (gram, coarse), policy=Policy(axis=tiles.policy.axis)
-    )
-
-    def factor_one(member):
-        gram, coarse = member
-        return factor(replace(gram, coarse=coarse), regularization=regularization)
-
-    inverse, kinds = map_reduce(factor_one, ensemble, 'auto')
-    return StackedEnsemble(
-        tiles.size,
-        inverse,
-        # stacked over the segments, an inverse is one per observation among the tiles; the
-        # shared leaves, of kind None, stay None
-        jax.tree.map(lambda _: 'segment', kinds),
-        policy=tiles.policy,
-        owner=tiles.owner,
-        segments=tiles.segments,
-    )
-
-
-def _with_shared_templates(
-    tile: Tile, operator: TemplateOperator, inverse: tuple[AbstractLinearOperator, Any]
-) -> Tile:
-    """`tile` with the templates its observation's detectors share, their Gram factored."""
-    shared = TemplateBundle(operator, *inverse)
-    return replace(tile, explicit=tile.explicit | {SHARED_TEMPLATES: shared})
+    output = tile_pass.kernel(read, inputs, *shared)
+    if not jax.tree.leaves((output.summed, output.common)):
+        return PassResult(output.total, None, output.tile)
+    observation = tile_pass.finish(output.summed, output.common)
+    return PassResult(output.total, observation, tile_pass.join(output.tile, observation))

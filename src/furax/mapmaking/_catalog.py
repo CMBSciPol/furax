@@ -5,8 +5,8 @@ Each observation is probed and read by one process. The rows each process fills 
 """
 
 import pickle
-from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from dataclasses import dataclass
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -14,88 +14,67 @@ import numpy as np
 import polars as pl
 from fastquat import Quaternion
 from jax.experimental import multihost_utils as mhu
-from jaxtyping import Bool, Float64, Int64
+from jaxtyping import Bool, Float64
 
 from furax.obs.coords import quat_to_xieta
 
-from ._model import DROP_REASONS
-from ._observation import ObservationBufferShape
+from ._observation import ObservationProbe
 from ._reader import ObservationRecord
+from ._tile import DROP_REASONS
 from .results import _OBSERVATIONS_SCHEMA
 
 type Read = ObservationRecord | str
 """What a process read of an observation, or the exception that stopped its load."""
 
 
-class ProbeRecord(NamedTuple):
-    """What a run keeps of the probe of an observation (see [`ObservationProbe`][]).
-
-    The run keeps what it derives for the explicit gaps from the sample rate and the good ranges
-    the probe reports, not the ranges.
-    """
-
-    shape: ObservationBufferShape
-    """The sizes of the buffers the observation is read into."""
-    knot_spacing: int | None = None
-    """The knot spacing of the explicit gaps at its sample rate, in samples, if probed."""
-    gap_amplitudes: int | None = None
-    """The most amplitudes the explicit gaps of one of its detectors kept need at that spacing, if
-    its good ranges were probed."""
-
-
-@dataclass
+@dataclass(frozen=True)
 class ObservationCatalog:
-    """What a run knows of each of its observations, keyed by observation index.
-
-    The probes are known from the start; each read pass replaces `reads`.
-    """
+    """What a run knows of its observations before it reads them, keyed by observation index."""
 
     names: list[str]
     """The names of the observations, as given, in observation order."""
-    probes: dict[int, ProbeRecord | str]
-    """The probe of each observation, or the exception it raised."""
-    reads: dict[int, Read] = field(default_factory=dict)
-    """What the last pass read of each observation, or the exception that stopped its load; an
-    observation not loaded, such as one whose probe failed, is absent."""
-
-    @property
-    def probed(self) -> Int64[np.ndarray, 'obs 3']:
-        """The detector, sample and interval counts probed; zero for a failed probe."""
-        probed = np.zeros((len(self.names), 3), np.int64)
-        for i, probe in self.probes.items():
-            if not isinstance(probe, str):
-                probed[i] = probe.shape
-        return probed
+    probes: dict[int, ObservationProbe | str]
+    """The probe of each observation, without its good ranges, or the exception it raised. The
+    shapes include the gap amplitudes the detectors need when the gaps are explicit."""
 
     @property
     def probe_failed(self) -> Bool[np.ndarray, ' obs']:
         """Per observation, whether its probe raised."""
         return np.array([isinstance(self.probes.get(i), str) for i in range(len(self.names))])
 
-    def failures(self) -> list[tuple[str, str]]:
-        """The name and the reason of each observation not read, in observation order."""
+    def failures(self, reads: dict[int, Read]) -> list[tuple[str, str]]:
+        """The name and the reason of each observation not read, in observation order.
+
+        Args:
+            reads: What was read of each observation, or the exception that stopped its load; an
+                observation not loaded, such as one whose probe failed, is absent.
+        """
         return [
-            (self.names[i], self._failure(i) or 'not read')
+            (self.names[i], self._failure(i, reads.get(i)) or 'not read')
             for i in range(len(self.names))
-            if not isinstance(self.reads.get(i), ObservationRecord)
+            if not isinstance(reads.get(i), ObservationRecord)
         ]
 
-    def to_table(self, drops: dict[str, Bool[np.ndarray, 'obs det']] | None = None) -> pl.DataFrame:
+    def to_table(
+        self,
+        reads: dict[int, Read],
+        drops: dict[str, Bool[np.ndarray, 'obs det']] | None = None,
+    ) -> pl.DataFrame:
         """The catalog as `MapMakingResults.observations` holds it.
 
         Args:
+            reads: What was read of each observation.
             drops: Per detector of each observation, whether it was dropped, by reason; each
                 observation counts them in the column of the reason.
         """
-        rows = [self._row(i) for i in range(len(self.names))]
+        rows = [self._row(i, reads.get(i)) for i in range(len(self.names))]
         for reason, dropped in (drops or {}).items():
             for row, count in zip(rows, dropped.sum(axis=-1), strict=True):
                 row[reason] = int(count)
         return pl.DataFrame(rows, schema=_OBSERVATIONS_SCHEMA, orient='row')
 
-    def _row(self, i: int) -> dict[str, Any]:
+    def _row(self, i: int, read: Read | None) -> dict[str, Any]:
         probe = self.probes.get(i)
-        read = self.reads.get(i)
         row: dict[str, Any] = {
             'name': self.names[i],
             'loaded': False,
@@ -108,7 +87,7 @@ class ObservationCatalog:
             'load_seconds': None,
             'error': None,
         }
-        if isinstance(probe, ProbeRecord):
+        if isinstance(probe, ObservationProbe):
             shape = probe.shape
             row |= {'probed_detectors': shape.detector_count, 'probed_samples': shape.sample_count}
         if isinstance(read, ObservationRecord):
@@ -121,14 +100,13 @@ class ObservationCatalog:
                 'load_seconds': read.load_seconds,
                 'error': read.error,
             }
-        if failure := self._failure(i):
+        if failure := self._failure(i, read):
             row['error'] = failure
         return row
 
-    def _failure(self, i: int) -> str | None:
+    def _failure(self, i: int, read: Read | None) -> str | None:
         """Why observation `i` was not probed or loaded, if it was not."""
         probe = self.probes.get(i)
-        read = self.reads.get(i)
         if isinstance(probe, str):
             return f'probe failed: {probe}'
         if isinstance(read, str):

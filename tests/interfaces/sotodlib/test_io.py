@@ -17,6 +17,7 @@ from furax.mapmaking import (
     HashedObservationMetadata,
     MapMakingConfig,
     MultiObservationMapMaker,
+    ObservationBufferShape,
     ObservationReader,
     ReaderField,
 )
@@ -138,8 +139,8 @@ def test_probe(observations) -> None:
     """The lazy observation sizes its buffers without (necessarily) a full load."""
     for i, obs in enumerate(observations):
         # n_intervals stays 0 unless scanning_intervals is requested
-        assert obs.probe().shape == (OBS_NDET[i], OBS_NSAMPLE[i], 0)
-        assert obs.probe(intervals=True).shape == (
+        assert obs.probe().shape == ObservationBufferShape(OBS_NDET[i], OBS_NSAMPLE[i], 0)
+        assert obs.probe(intervals=True).shape == ObservationBufferShape(
             OBS_NDET[i],
             OBS_NSAMPLE[i],
             OBS_NINTERVAL[i],
@@ -161,8 +162,8 @@ def test_lazy_preproc_observation(tmp_path) -> None:
     # the probe reads an upper bound straight from the archive metadata (no pipeline run);
     # here the no-op pipeline neither cuts nor trims, so the bound matches the load exactly.
     # n_intervals is only populated (via a load) when scanning_intervals is requested.
-    assert lazy.probe().shape == (OBS_NDET[0], OBS_NSAMPLE[0], 0)
-    assert lazy.probe(intervals=True).shape == (
+    assert lazy.probe().shape == ObservationBufferShape(OBS_NDET[0], OBS_NSAMPLE[0], 0)
+    assert lazy.probe(intervals=True).shape == ObservationBufferShape(
         OBS_NDET[0],
         OBS_NSAMPLE[0],
         OBS_NINTERVAL[0],
@@ -177,7 +178,7 @@ def test_downsample(demodulated: bool) -> None:
 
     # ceil(1000 / 3) == 334
     expected_nsamp = -(-OBS_NSAMPLE[0] // 3)
-    assert lazy.probe().shape == (OBS_NDET[0], expected_nsamp, 0)
+    assert lazy.probe().shape == ObservationBufferShape(OBS_NDET[0], expected_nsamp, 0)
     obs = lazy.get_data()
     assert obs.n_samples == expected_nsamp
     if demodulated:
@@ -195,7 +196,7 @@ def test_lazy_preproc_probe_shape_downsample(tmp_path) -> None:
 
     # ceil(1000 / 3) == 334, the same count downsample_obs produces in the real load
     expected_nsamp = -(-OBS_NSAMPLE[0] // 3)
-    assert lazy.probe().shape == (OBS_NDET[0], expected_nsamp, 0)
+    assert lazy.probe().shape == ObservationBufferShape(OBS_NDET[0], expected_nsamp, 0)
     assert lazy.get_data().n_samples == expected_nsamp
 
 
@@ -226,7 +227,7 @@ def test_lazy_preproc_join_selected_groups(tmp_path) -> None:
         OBS_IDS[1], config, detector_selection={'detset': 'detset0_1'}, join_groups=True
     )
 
-    assert lazy.probe().shape == (OBS_NDET[1] // 2, OBS_NSAMPLE[1], 0)
+    assert lazy.probe().shape == ObservationBufferShape(OBS_NDET[1] // 2, OBS_NSAMPLE[1], 0)
     assert lazy.get_data().n_detectors == OBS_NDET[1] // 2
 
 
@@ -302,7 +303,7 @@ def test_lazy_preproc_join_groups_skips_a_group_without_record(tmp_path, caplog)
     config = build_preproc_db(tmp_path, [FOLDER / FILES[1]], n_detsets=2)
     lazy = LazyPreprocSOTODLibObservation(OBS_IDS[1], config, join_groups=True)
 
-    assert lazy.probe().shape == (OBS_NDET[1] // 2, OBS_NSAMPLE[1], 0)
+    assert lazy.probe().shape == ObservationBufferShape(OBS_NDET[1] // 2, OBS_NSAMPLE[1], 0)
     assert lazy.get_data().n_detectors == OBS_NDET[1] // 2
     # the group is reported in plain Python values, not as numpy scalars
     assert "No preprocessing record for {'detset': 'detset0_1'}" in caplog.text
@@ -715,8 +716,9 @@ def test_preproc_context_cache(tmp_path, monkeypatch) -> None:
 
 def test_binned_mapmaker_over_preproc_db(tmp_path) -> None:
     """Bin a map straight from the preproc db, exercising the full streaming pipeline."""
-    config_path = build_preproc_db(tmp_path, [FOLDER / f for f in FILES])
-    observations = [LazyPreprocSOTODLibObservation(obs_id, config_path) for obs_id in OBS_IDS]
+    config_path = build_preproc_db(tmp_path, [FOLDER / FILES[0]])
+    # the same one twice: the test files have different sample rates
+    observations = [LazyPreprocSOTODLibObservation(OBS_IDS[0], config_path) for _ in range(2)]
 
     stokes = 'IQU'
     config = MapMakingConfig(
@@ -739,8 +741,9 @@ def test_mapmaker_reads_each_observation_once(tmp_path, monkeypatch) -> None:
     """A full run loads (and preprocesses) each observation exactly once, not twice."""
     from furax.interfaces.sotodlib.observation import SOTODLibObservation
 
-    config_path = build_preproc_db(tmp_path, [FOLDER / f for f in FILES])
-    observations = [LazyPreprocSOTODLibObservation(obs_id, config_path) for obs_id in OBS_IDS]
+    config_path = build_preproc_db(tmp_path, [FOLDER / FILES[0]])
+    # the same one twice: the test files have different sample rates
+    observations = [LazyPreprocSOTODLibObservation(OBS_IDS[0], config_path) for _ in range(2)]
 
     n_loads = 0
     original = SOTODLibObservation.from_preproc_group.__func__

@@ -491,17 +491,21 @@ class ObservationBufferShape(NamedTuple):
         detector_count: Number of detectors.
         sample_count: Number of time samples per detector.
         interval_count: Number of scanning intervals; 0 when they were not requested.
+        gap_amplitude_count: Number of amplitudes of the gaps of each detector, when the gaps are
+            solved for with the map (`GapTreatment.EXPLICIT`); 0 otherwise. The mapmaker sets it:
+            the probe of an observation leaves it at 0.
     """
 
     detector_count: int
     sample_count: int
     interval_count: int = 0
+    gap_amplitude_count: int = 0
 
     @property
     def volume(self) -> int:
         """Number of time-ordered elements, ``detector_count * sample_count``.
 
-        Scanning intervals are metadata rather than samples, so the interval axis does not count.
+        Scanning intervals and gap amplitudes are not samples: they do not count.
         """
         return self.detector_count * self.sample_count
 

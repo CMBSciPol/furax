@@ -8,15 +8,19 @@ unnoticed, and with x64 off, in a subprocess so the flag flip does not leak into
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import pytest
 from numpy.testing import assert_allclose, assert_array_equal
 
 from furax.mapmaking import MultiObservationMapMaker, ObservationReader
-from furax.mapmaking._model import _sample_rate
+from furax.mapmaking._model import build_model
+from furax.mapmaking._observation import _sample_rate
+from furax.mapmaking._plan import reader_fields
 from furax.mapmaking.config import NoiseFitConfig, SolverConfig, WeightingConfig
-from tests.mapmaking.helpers import FakeLazyObservation, FakeObservation, accumulate, healpix_config
+from tests.mapmaking.helpers import FakeLazyObservation, FakeObservation, healpix_config, model_of
 
 REQUIRED_FIELDS = [
     'sample_data',
@@ -80,7 +84,7 @@ def test_reader_rebases_timestamps_before_the_float32_cast() -> None:
 def test_mapmaker_readers_use_config_dtype(double_precision: bool, expected_dtype) -> None:
     config = healpix_config(nside=8, double_precision=double_precision)
     maker = MultiObservationMapMaker(config).prepare([FakeLazyObservation()])
-    (reader,) = maker.build_readers(REQUIRED_FIELDS)
+    reader = maker.data.buckets[0].reader
     assert reader.dtype == expected_dtype
     for field in REQUIRED_FIELDS:
         # the TOD is always read in float32
@@ -99,19 +103,18 @@ def test_float32_tod_accumulates_like_float64(detector_tile_size: int) -> None:
         detector_tile_size=detector_tile_size,
     )
     maker = MultiObservationMapMaker(config).prepare(observations)
-    reference = MultiObservationMapMaker(config).prepare(observations)
-    # like the mapmaker's own readers, read into buffers of whole tiles
-    (bucket,) = reference.layout.buckets
-    shapes = [shape.whole_tiles(bucket.tile_size) for shape in reference._probe_shapes]
-    reference.readers = (
-        ObservationReader.from_observations(
-            observations,
-            requested_fields=reference.reader_fields,
-            sample_dtype=jnp.float64,
-            shapes=shapes,
-        ),
+    float32 = model_of(maker)
+    # like the mapmaker's own reader, read into buffers of whole tiles
+    (data,) = maker.data.buckets
+    shapes = [s.whole_tiles(data.bucket.tile_size) for s in maker.data.plan.buffer_shapes]
+    reader = ObservationReader.from_observations(
+        observations,
+        requested_fields=reader_fields(config),
+        sample_dtype=jnp.float64,
+        shapes=shapes,
     )
-    float64, float32 = accumulate(reference), accumulate(maker)
+    with jax.set_mesh(data.placement.mesh):
+        float64 = build_model([replace(data, reader=reader)], config, maker.landscape)
     assert float32.rhs['map'].data.dtype == jnp.float64
     assert_array_equal(float32.hit_map, float64.hit_map)
     assert_allclose(float32.rhs['map'].data, float64.rhs['map'].data, rtol=1e-12)

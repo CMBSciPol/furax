@@ -8,9 +8,9 @@ observation's data, and [`build_templates`][furax.mapmaking.templates.build_temp
 [`TemplatesConfig`][furax.mapmaking.config.TemplatesConfig] enables.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
-from typing import Any
+from typing import Any, Final, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -64,18 +64,15 @@ def build_templates(
     config: TemplatesConfig,
     data: Mapping[str, Any],
     tod_format: TODFormat,
-    *,
-    temperature: Float[Array, 'det samp'] | None = None,
 ) -> tuple[dict[str, Template], dict[str, Template]]:
     """The templates `config` enables for an observation, explicit and implicit.
 
     Args:
         config: The templates to build.
         data: The observation's fields, as the reader returns them (see
-            [`required_reader_fields`][furax.mapmaking.templates.required_reader_fields]).
+            [`required_reader_fields`][furax.mapmaking.templates.required_reader_fields]). The T2P
+            template needs the I stream in their sample data.
         tod_format: The observation's TOD, on which the templates are seen.
-        temperature: The I timestream, from which the T2P template is built; by default, the I
-            stream of the sample data.
 
     Returns:
         The templates whose amplitudes are solved for with the map, and those marginalized, by
@@ -85,30 +82,12 @@ def build_templates(
         ValueError: If `config` enables no template.
         NotImplementedError: If `config` enables the ground template.
     """
-    if config.ground is not None:
-        raise NotImplementedError(
-            'Ground templates are not supported in the multi-observation path.'
-        )
     explicit: dict[str, Template] = {}
     implicit: dict[str, Template] = {}
-    builders = {
-        'spline_drift': spline_drift_templates,
-        'azimuth_synchronous': azimuth_synchronous_templates,
-        'hwp_synchronous': hwp_synchronous_templates,
-        'azimuth_hwp_synchronous': azimuth_hwp_synchronous_templates,
-        'binned_azimuth_hwp_synchronous': binned_azimuth_hwp_synchronous_templates,
-        'spline_hwp_synchronous': spline_hwp_synchronous_templates,
-    }
     implicit_names = config.implicit_names()
-    for name, build in builders.items():
-        if (section := getattr(config, name)) is not None:
-            (implicit if name in implicit_names else explicit).update(
-                build(section, data, tod_format)
-            )
-    if config.t2p is not None:
-        explicit.update(t2p_templates(config.t2p, data, tod_format, temperature=temperature))
-    if config.common_mode is not None:
-        explicit.update(common_mode_templates(config.common_mode, data, tod_format))
+    for name, kind, section in _enabled(config):
+        templates = kind.build(section, data, tod_format)
+        (implicit if name in implicit_names else explicit).update(templates)
     if not explicit and not implicit:
         raise ValueError('config.templates is set but no template is active.')
     return explicit, implicit
@@ -116,39 +95,7 @@ def build_templates(
 
 def required_reader_fields(config: TemplatesConfig) -> set[str]:
     """The fields of an observation the templates `config` enables are built from."""
-    fields: set[str] = set()
-    if config.spline_drift is not None:
-        fields |= {ReaderField.TIMESTAMPS, ReaderField.VALID_SCANNING_MASKS}
-    if config.azimuth_synchronous is not None:
-        fields |= {ReaderField.AZIMUTH}
-    if config.hwp_synchronous is not None:
-        fields |= {ReaderField.HWP_ANGLES}
-    if config.azimuth_hwp_synchronous is not None:
-        fields |= {ReaderField.AZIMUTH, ReaderField.HWP_ANGLES}
-    if any(
-        section is not None and section.split_scans
-        for section in (config.azimuth_synchronous, config.azimuth_hwp_synchronous)
-    ):
-        fields |= {ReaderField.LEFT_SCAN_MASK, ReaderField.RIGHT_SCAN_MASK}
-    if config.binned_azimuth_hwp_synchronous is not None:
-        fields |= {ReaderField.AZIMUTH, ReaderField.HWP_ANGLES}
-    if config.spline_hwp_synchronous is not None:
-        fields |= {ReaderField.TIMESTAMPS, ReaderField.HWP_ANGLES}
-    if config.t2p is not None:
-        fields |= {ReaderField.SAMPLE_DATA, ReaderField.TIMESTAMPS}
-        if config.t2p.zernike_order is not None or config.t2p.quadrupole_order is not None:
-            fields |= {ReaderField.Q_BORE_DET}
-    if config.common_mode is not None:
-        fields |= {
-            ReaderField.TIMESTAMPS,
-            ReaderField.VALID_SCANNING_MASKS,
-            ReaderField.Q_BORE_DET,
-        }
-    if config.ground is not None:
-        raise NotImplementedError(
-            'Ground templates are not supported in the multi-observation path.'
-        )
-    return fields
+    return set().union(*(kind.fields(section) for _, kind, section in _enabled(config)))
 
 
 def spline_drift_templates(
@@ -260,24 +207,20 @@ def t2p_templates(
     config: T2PConfig,
     data: Mapping[str, Any],
     tod_format: TODFormat,
-    *,
-    temperature: Float[Array, 'det samp'] | None = None,
 ) -> dict[str, Template]:
     """The temperature-to-polarization leakage on the Q and U streams of the TOD, none without.
 
-    Each detector's leakage is its own temperature stream, `temperature`, by default the I stream
-    of the sample data. Q and U each fit their own amplitudes per detector, or, with
-    `config.zernike_order` or `config.quadrupole_order`, a few amplitudes shared by the detectors:
-    the leakage follows a polarization field over the focal plane, from the detector quaternions
-    in `data`.
+    Each detector's leakage is its own temperature stream, the I stream of the sample data: `data`
+    holds it even when `tod_format` does not. Q and U each fit their own amplitudes per detector,
+    or, with `config.zernike_order` or `config.quadrupole_order`, a few amplitudes shared by the
+    detectors: the leakage follows a polarization field over the focal plane, from the detector
+    quaternions in `data`.
     """
     streams = _qu_streams(tod_format)
     if not streams:
         return {}
-    if temperature is None:
-        temperature = data[ReaderField.SAMPLE_DATA].i
     basis = t2p_basis(
-        temperature,
+        data[ReaderField.SAMPLE_DATA].i,
         tod_format.dtype,
         fit_band=config.fit_band,
         sample_rate=_sample_rate(data[ReaderField.TIMESTAMPS]),
@@ -839,3 +782,75 @@ def spline_hwp_synchronous_basis(
     return WindowedBasis(
         offset, weights.astype(dtype), sub_values, n_blocks=n_knots + 2, block_lengths=lengths
     )
+
+
+class _TemplateKind(NamedTuple):
+    """How the templates of one section of `TemplatesConfig` are built."""
+
+    build: Callable[..., dict[str, Template]]
+    """Builds them, by name, from the section, the fields of the observation and its TOD format."""
+    fields: Callable[[Any], set[str]]
+    """The fields of the observation they are built from, given the section."""
+
+
+def _enabled(config: TemplatesConfig) -> Iterator[tuple[str, _TemplateKind, Any]]:
+    """The name, the kind and the section of each template `config` enables."""
+    if config.ground is not None:
+        raise NotImplementedError(
+            'Ground templates are not supported in the multi-observation path.'
+        )
+    for name, kind in _TEMPLATE_KINDS.items():
+        if (section := getattr(config, name)) is not None:
+            yield name, kind, section
+
+
+def _scan_mask_fields(config: AzimuthSynchronousConfig | AzimuthHWPSynchronousConfig) -> set[str]:
+    if not config.split_scans:
+        return set()
+    return {ReaderField.LEFT_SCAN_MASK, ReaderField.RIGHT_SCAN_MASK}
+
+
+def _t2p_fields(config: T2PConfig) -> set[str]:
+    fields: set[str] = {ReaderField.SAMPLE_DATA, ReaderField.TIMESTAMPS}
+    if config.zernike_order is not None or config.quadrupole_order is not None:
+        fields.add(ReaderField.Q_BORE_DET)
+    return fields
+
+
+_TEMPLATE_KINDS: Final[dict[str, _TemplateKind]] = {
+    'spline_drift': _TemplateKind(
+        spline_drift_templates,
+        lambda _: {ReaderField.TIMESTAMPS, ReaderField.VALID_SCANNING_MASKS},
+    ),
+    'azimuth_synchronous': _TemplateKind(
+        azimuth_synchronous_templates,
+        lambda config: {ReaderField.AZIMUTH} | _scan_mask_fields(config),
+    ),
+    'hwp_synchronous': _TemplateKind(
+        hwp_synchronous_templates,
+        lambda _: {ReaderField.HWP_ANGLES},
+    ),
+    'azimuth_hwp_synchronous': _TemplateKind(
+        azimuth_hwp_synchronous_templates,
+        lambda config: {ReaderField.AZIMUTH, ReaderField.HWP_ANGLES} | _scan_mask_fields(config),
+    ),
+    'binned_azimuth_hwp_synchronous': _TemplateKind(
+        binned_azimuth_hwp_synchronous_templates,
+        lambda _: {ReaderField.AZIMUTH, ReaderField.HWP_ANGLES},
+    ),
+    'spline_hwp_synchronous': _TemplateKind(
+        spline_hwp_synchronous_templates,
+        lambda _: {ReaderField.TIMESTAMPS, ReaderField.HWP_ANGLES},
+    ),
+    't2p': _TemplateKind(t2p_templates, _t2p_fields),
+    'common_mode': _TemplateKind(
+        common_mode_templates,
+        lambda _: {
+            ReaderField.TIMESTAMPS,
+            ReaderField.VALID_SCANNING_MASKS,
+            ReaderField.Q_BORE_DET,
+        },
+    ),
+}
+"""The templates, by the name of their section of `TemplatesConfig`: a new template is a
+section, a builder and an entry here."""

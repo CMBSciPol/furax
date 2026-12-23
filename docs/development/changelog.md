@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AssemblyOperator` assembles the members of an ensemble, each acting on its own parts of the vectors, set per leaf by `in_strides` and `out_strides`; `RaggedAssemblyOperator` assembles a list of operators of different shapes (#525)
 - `DeferredOperator(build, *members)`, the operator `build(*members)` built when applied: lifted over a `StackedEnsemble`, it keeps the ensemble's arrays at their strides (#499)
 - `reduce` fuses `AssemblyOperator`s over the same ensemble into one sweep over the members: composed through vectors of one entry per member, or summed while reading the same input or writing the same output (#529)
+- `PointingOperator.with_landscape` reads the same samples from the map of another landscape, through `AbstractSampler.with_landscape` (#505)
 
 ### Changed
 
@@ -84,7 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `furax-so-map` logs the excluded observations as a warning with their reasons, and adds one line per observation read, the start of each solve and a progress line every 10 CG steps (#432)
 - `furax-so-map` shows the messages below WARNING of process 0 only on the console, and its log files also hold the messages logged before they were created (#432)
 - The multi-observation mapmaker's pass over the data runs on the ensemble engine: a `HostEnsemble` of each bucket's slots replaces the hand-rolled accumulation loop (#401)
-- The multi-observation mapmaker's left-hand side (`BucketNormalOperator`, `MemberOperator`) runs on the ensemble engine (#414)
+- The multi-observation mapmaker's left-hand side runs on the ensemble engine (#414)
 - `LazyPreprocSOTODLibObservation` now caches each preprocessing group in a file of its own, shared by runs that select or join the wafers differently (#450)
 - `furax-so-map` and `furax-so-cache` select every wafer by default, instead of `ws0`; `--wafer` selects a subset, and the value `all` is removed (#449)
 - Documentation: the navigation is pinned in the left sidebar, and the user-guide URLs use dashes, e.g. `user-guide/getting-started/` (#460)
@@ -134,6 +135,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NoiseFitConfig.high_freq_nyquist` defaults to `None`: the white band of the noise fit is the top octave of the frequencies it fits, instead of the frequencies above 2% of Nyquist (#563)
 - `interpolate_gaps` and `fill_gaps_pca` take the sample rate, and average the valid samples within 0.1 s of each edge of a gap instead of 32 samples (#565)
 - `furax.tree.normal_like` and `uniform_like` of a structure with an explicit sharding raise when no mesh is set, instead of ignoring the sharding (#569)
+- `WeightOperator.weight` is renamed `ninv`, as in `NestedWeightOperator` (#505)
+- **Breaking:** `build_templates` and `t2p_templates` lose `temperature`: they read the I stream of the sample data in their `data` (#505)
+- The multi-observation mapmaker raises when the sample rates of its observations, as probed, differ by more than 1% (#505)
+- `ObservationBufferShape` has a fourth field, `gap_amplitude_count`: the amplitudes the explicit gaps of a detector are given (#505)
+- **Breaking:** `MapMakingRun` keeps `make_maps`, `build_landscape`, `landscape` and `layout`: `read_data`, `build_readers`, `readers`, `reader_fields`, `placement` and `pixel_selection` are removed (#505)
 
 ### Removed
 

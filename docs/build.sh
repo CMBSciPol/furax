@@ -9,11 +9,6 @@ if [ -z "${XLA_FLAGS}" ]; then
     export XLA_FLAGS
 fi
 
-# Execute the notebooks and convert them to the Markdown pages the nav references
-if ls docs/user-guide/*.ipynb > /dev/null 2>&1; then
-    jupyter nbconvert --to markdown --execute docs/user-guide/*.ipynb
-fi
-
 zensical build
 
 # The theme pins the navigation sidebar only from 76.25em (1220px) up and uses a

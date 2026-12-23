@@ -205,11 +205,10 @@ def full_like[P: ArrayPyTree](x: P, fill_value: ScalarLike) -> P:
 
 
 def _sample_like(sample: Callable[..., Array], leaf: Any, key: Key[Array, '']) -> Array:
-    """Return `sample(key, shape, dtype, ...)` placed as `jnp.full_like(leaf, 0)` would be.
+    """Return `sample(key, shape, dtype, ...)` with the sharding of leaf.
 
-    The output takes the sharding of leaf: under tracing its abstract sharding, otherwise the
-    sharding of a committed array or of a `ShapeDtypeStruct`. An abstract sharding needs a mesh
-    context, without which the output gets the default placement, as in `jnp.full_like`.
+    That is under tracing its abstract sharding, otherwise the sharding of a committed array or of a
+    `ShapeDtypeStruct`. An explicit abstract sharding needs a mesh context, without which JAX raises.
     """
     shape, dtype = leaf.shape, leaf.dtype
     if isinstance(leaf, Tracer):
@@ -221,8 +220,6 @@ def _sample_like(sample: Callable[..., Array], leaf: Any, key: Key[Array, '']) -
     if sharding is None:
         return sample(key, shape, dtype)
     if isinstance(sharding, NamedSharding) and isinstance(sharding.mesh, AbstractMesh):
-        if jax.sharding.get_abstract_mesh().empty:
-            return sample(key, shape, dtype)
         return sample(key, shape, dtype, out_sharding=sharding)
     return jax.jit(lambda key: sample(key, shape, dtype), out_shardings=sharding)(key)
 
@@ -230,7 +227,9 @@ def _sample_like(sample: Callable[..., Array], leaf: Any, key: Key[Array, '']) -
 def normal_like[P: ArrayPyTree](x: P, key: Key[Array, '']) -> P:
     """Returns a pytrees of a normal values with the same structure as x.
 
-    Each leaf of the output has the sharding of the matching leaf of x.
+    Each leaf of the output has the sharding of the matching leaf of x. The structure of an array
+    sharded over explicit mesh axes does not hold the devices: it needs the mesh to be set with
+    `jax.set_mesh`, and raises a `ValueError` otherwise.
 
     Args:
         x: The pytree of array-like leaves with ``shape`` and ``dtype`` attributes, whose structure
@@ -257,7 +256,9 @@ def uniform_like[P: ArrayPyTree](
 ) -> P:
     """Returns a pytrees of a uniform values with the same structure as x.
 
-    Each leaf of the output has the sharding of the matching leaf of x.
+    Each leaf of the output has the sharding of the matching leaf of x. The structure of an array
+    sharded over explicit mesh axes does not hold the devices: it needs the mesh to be set with
+    `jax.set_mesh`, and raises a `ValueError` otherwise.
 
     Args:
         x: The pytree of array-like leaves with ``shape`` and ``dtype`` attributes, whose structure

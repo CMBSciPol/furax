@@ -127,6 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The noise fit of the mapmaker leaves out the frequencies above the low-pass cutoff of the TOD, which SO data read from their preprocessing (`AbstractObservation.get_frequency_cutoff`) (#563)
 - `NoiseFitConfig.high_freq_nyquist` defaults to `None`: the white band of the noise fit is the top octave of the frequencies it fits, instead of the frequencies above 2% of Nyquist (#563)
 - `interpolate_gaps` and `fill_gaps_pca` take the sample rate, and average the valid samples within 0.1 s of each edge of a gap instead of 32 samples (#565)
+- `furax.tree.normal_like` and `uniform_like` of a structure with an explicit sharding raise when no mesh is set, instead of ignoring the sharding (#569)
 
 ### Removed
 

@@ -158,6 +158,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `MaskOperator.from_boolean_mask` broadcasts a mask whose last axis has size 1, instead of masking all but the first sample (#557)
 - `furax.linalg.eigvalsh` returns correct eigenvalues for 2×2 and 3×3 matrices with very large or very small entries (#560)
 - The last function of `spline_basis`, and the last amplitude of the spline templates, is no longer always zero (#568)
+- `out_structure` of `BlockRowOperator`, `BlockColumnOperator` and `BlockDiagonalOperator` over an `Ensemble` no longer raises when the members leave their `out_structure` to the default (#520)
 
 ## [0.17.2] - 2026-10-30
 

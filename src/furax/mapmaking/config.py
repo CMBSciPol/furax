@@ -241,8 +241,10 @@ class NoiseFitConfig:
     high_freq_nyquist: float | None = None
     r"""The white band starts at `high_freq_nyquist` $\times f_\mathrm{Nyquist}$.
 
-    The mean PSD over the white band is the level of a [`WhiteNoiseModel`][] fit, and the starting
-    level of a [`OneOverFNoiseModel`][] fit, which then fits the level over every frequency.
+    The mean PSD over the white band is the level of a
+    [`WhiteNoiseModel`][furax.mapmaking.noise.WhiteNoiseModel] fit, and the starting level of a
+    [`OneOverFNoiseModel`][furax.mapmaking.noise.OneOverFNoiseModel] fit, which then fits the level
+    over every frequency.
 
     By default (`None`), the white band is the top octave of the frequencies fitted: those above
     half the highest one, set by the Nyquist frequency, `max_freq_nyquist` or the low-pass cutoff of
